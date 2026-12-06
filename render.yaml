@@ -1,0 +1,22 @@
+# Render — FDOeditar v1.5 (servidor seguro)
+# Como usar: conecte o repositório GitHub com a pasta server/ e crie o
+# Web Service na Render. As chaves vão em "Environment Variables" no painel
+# da Render, NUNCA neste arquivo.
+services:
+  - type: web
+    name: fdoeditar-server
+    runtime: node
+    plan: free
+    rootDir: server
+    buildCommand: npm install --omit=dev || true
+    startCommand: node server.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # As 3 chaves abaixo são OBRIGATÓRIAS — preencha no painel da Render
+      # (Dashboard → seu serviço → Environment), nunca aqui:
+      #   GEMINI_API_KEY, POLLO_API_KEY, A2E_API_KEY
+      # Opcionais (recomendados):
+      #   ADMIN_TOKEN  — senha do dono para confirmar pagamentos Pix
+      #   PIX_KEY      — chave Pix do dono para receber os pagamentos
+      #   PACK_PRICES_JSON — ex.: {"30":9.9,"100":24.9,"300":59.9,"1000":149.9}

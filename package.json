@@ -1,0 +1,1 @@
+{"description":"Servidor seguro do FDOeditar: guarda as chaves de IA (A2E, Gemini, Pollo), contas de usuário e créditos.","engines":{"node":">=18"},"main":"server.js","name":"fdoeditar-server","private":true,"scripts":{"start":"node server.js"},"version":"1.5.0"}
