@@ -28,7 +28,7 @@ const crypto = require('crypto');
 const { URL } = require('url');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.7.9';
+const VERSION = '1.8.0';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
@@ -53,7 +53,7 @@ const SESSION_DAYS = 30;
 
 /* Pacotes de créditos vendidos no app (preço em R$ — o dono edita aqui ou
    via PACK_PRICES_JSON, ex.: {"30":9.9,"100":24.9,"300":59.9,"1000":149.9}). */
-let PACKS = { 30: 9.90, 100: 24.90, 300: 59.90, 1000: 149.90 };
+let PACKS = { 50: 20.00, 100: 39.00, 300: 69.00, 1000: 149.90 };
 try {
   if (process.env.PACK_PRICES_JSON) {
     const p = JSON.parse(process.env.PACK_PRICES_JSON);
@@ -62,12 +62,13 @@ try {
 } catch (e) { /* mantém a tabela padrão */ }
 
 /* Custo de cada uso, em créditos do app (o dono edita aqui).
-   A2E: valores da tabela oficial a2e.ai/pricing, arredondados para o uso
-   típico (ex.: foto falante V1 de 5 s = 30). Gemini/Pollo: 1 texto, 5 imagem, 20 vídeo. */
+   A2E: valores da tabela oficial a2e.ai/pricing, conferidos em 2026-12-07.
+   Vídeo é cobrado POR SEGUNDO (taxa × duração), igual a A2E cobra — ver
+   a2eCost() abaixo. Gemini/Pollo: 1 texto, 5 imagem, 100 vídeo. */
 const COST = {
   geminiText: 1,
   geminiImage: 5,
-  geminiVideo: 20,
+  geminiVideo: 100,
   polloImage: 5,
   polloVideo: 20,
   a2e: {
@@ -241,8 +242,50 @@ async function proxyUpstream(res, upstreamUrl, method, headers, bodyBuf, charge)
   });
   res.end(text);
 }
-function a2eCost(pathname) {
+/* Taxas por segundo da A2E, conferidas na página oficial a2e.ai/pricing
+   em 2026-12-07 (seção "Cost of A2E Functions in Credits" e tabela
+   comparativa). Vídeo é cobrado taxa × duração, igual a A2E cobra.
+   Duração: o app envia `duration` (foto falante) ou `duration` +
+   `video_time` (imagem para vídeo; `video_time` é o parâmetro oficial
+   da API). Sem duração no corpo, usa o padrão da ferramenta (5 s para
+   imagem para vídeo, 3 s para foto falante). Arredonda para cima, mínimo 1 s. */
+function a2eSecs(body, defSecs) {
+  var s = 0;
+  if (body) {
+    if (typeof body.video_time === 'number') s = body.video_time;
+    else if (typeof body.duration === 'number') s = body.duration;
+    else if (typeof body.video_time === 'string') s = parseFloat(body.video_time);
+    else if (typeof body.duration === 'string') s = parseFloat(body.duration);
+  }
+  if (!isFinite(s) || s <= 0) s = defSecs;
+  return Math.max(1, Math.ceil(s));
+}
+function a2eCost(pathname, body) {
   const p = pathname.toLowerCase();
+  /* Imagem para vídeo: V1 6/s, V2 8/s. O app envia model_version
+     (doc oficial da API: a2e | a2e-v2 | a2e-v2-flash; a2e-v2-flash usa
+     o preço da V1). Sem modelo no corpo, usa 6/s — é o padrão da API
+     para quem não é Ultra (doc oficial). Ex.: V2 5 s = 40, 10 s = 80, 15 s = 120. */
+  if (p === '/v1/userimage2video/start') {
+    var mv = body && typeof body.model_version === 'string' ? body.model_version.toLowerCase() : '';
+    var rate = (mv === 'a2e-v2') ? 8 : 6;
+    return rate * a2eSecs(body, 5);
+  }
+  /* Foto falante: V1 6/s, V2 30/s (o app envia model_version v1/v2). */
+  if (p === '/v1/talkingphoto/start') {
+    var pv = body && (body.model_version || body.product_version);
+    var rate2 = (String(pv == null ? '' : pv).toLowerCase() === 'v2') ? 30 : 6;
+    return rate2 * a2eSecs(body, 3);
+  }
+  /* PENDENTE (v1.8.0): as ferramentas abaixo cobram por segundo na A2E,
+     mas o corpo da requisição não traz a duração — por isso mantêm o
+     custo fixo antigo. Nunca inventar taxa:
+     - talking-video: 6/s verificado, sem duração no corpo.
+     - face-swap vídeo: 1/s verificado, sem duração e sem dizer se é foto ou vídeo.
+     - head-swap vídeo: 6/s verificado, sem duração e sem dizer se é foto ou vídeo.
+     - motion-transfer: taxa incerta (não é "Actor Animation"), sem duração.
+     - seedance: 2.0 de 40 a 380/s e 2.5 de 50 a 460/s conforme a
+       resolução, sem duração nem resolução no corpo. */
   if (COST.a2e[p] !== undefined) return COST.a2e[p];
   if (p.indexOf('/start') >= 0 || p.indexOf('/add') >= 0 || p.indexOf('/generate') >= 0 || p.indexOf('/training') >= 0) return COST.a2eDefault;
   return 0; // consultas de andamento (detail/list) não cobram de novo
@@ -943,7 +986,7 @@ const server = http.createServer(async function (req, res) {
     if (pathname === '/api/buy' && req.method === 'POST') {
       const b = await readJson(req);
       const credits = Number(b.credits);
-      if (!PACKS[credits]) return err(res, 400, 'Pacote inválido. Escolha 30, 100, 300 ou 1.000 créditos.');
+      if (!PACKS[credits]) return err(res, 400, 'Pacote inválido. Escolha 50, 100, 300 ou 1.000 créditos.');
       const order = { id: newId(), userId: user.id, credits: credits, price: PACKS[credits], status: 'pending', createdAt: Date.now() };
       DB.orders.push(order);
       saveDb();
@@ -1017,9 +1060,13 @@ const server = http.createServer(async function (req, res) {
     if (pathname.indexOf('/a2e') === 0) {
       if (!A2E_KEY) return err(res, 503, 'Servidor sem chave da A2E. O dono precisa configurar A2E_API_KEY (plano Pro).');
       const rest = pathname.slice('/a2e'.length) || '/';
-      const cost = req.method === 'POST' ? a2eCost(rest) : 0;
-      if (!needCredits(res, user, cost)) return;
+      /* v1.8.0: lê o corpo ANTES de calcular o custo — o vídeo é cobrado
+         por segundo (taxa × duração) e a duração vem no corpo. */
       const body = req.method === 'POST' ? await readBody(req) : null;
+      let bodyJson = null;
+      if (body && body.length) { try { bodyJson = JSON.parse(body.toString('utf8')); } catch (e) { bodyJson = null; } }
+      const cost = req.method === 'POST' ? a2eCost(rest, bodyJson) : 0;
+      if (!needCredits(res, user, cost)) return;
       return proxyUpstream(res, 'https://api.a2e.ai' + rest + u.search, req.method,
         { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + A2E_KEY }, body,
         cost ? { user: user, cost: cost } : null);
