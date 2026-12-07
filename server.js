@@ -4,8 +4,10 @@
  * COMO FUNCIONA (leia antes de mexer):
  * - As chaves da A2E, do Gemini e do Pollo ficam SÓ neste servidor, lidas
  *   das variáveis de ambiente (GEMINI_API_KEY, POLLO_API_KEY, A2E_API_KEY).
- *   Nunca coloque chave neste arquivo, nunca devolva chave numa resposta e
- *   nunca imprima chave em log. O APK não contém nenhuma chave.
+ *   A chave do Tavily (TAVILY_API_KEY, pesquisa feita para IA) também
+ *   fica só aqui. Nunca coloque chave neste arquivo, nunca devolva chave
+ *   numa resposta e nunca imprima chave em log. O APK não contém
+ *   nenhuma chave.
  * - O app fala com este servidor, e só este servidor fala com as IAs.
  * - Cada usuário tem conta (e-mail + senha com hash) e saldo de créditos
  *   guardado aqui. Cada uso de IA desconta do saldo ANTES de chamar a IA;
@@ -26,7 +28,7 @@ const crypto = require('crypto');
 const { URL } = require('url');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.7.6';
+const VERSION = '1.7.8';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
@@ -35,6 +37,14 @@ const PIX_KEY = process.env.PIX_KEY || '';
 const GEMINI_KEY = process.env.GEMINI_API_KEY || '';
 const POLLO_KEY = process.env.POLLO_API_KEY || '';
 const A2E_KEY = process.env.A2E_API_KEY || '';
+/* v1.7.8 — Tavily (API de pesquisa feita para IA): a chave fica SÓ no
+   Environment da Render (TAVILY_API_KEY); nunca aparece em log nem em
+   resposta. Sem a chave, o servidor nem tenta o Tavily e a pesquisa
+   antiga continua igual. TAVILY_BASE_URL só existe para teste local
+   (o teste usa um servidor falso no lugar da api.tavily.com); na Render
+   não é configurado. */
+const TAVILY_KEY = process.env.TAVILY_API_KEY || '';
+const TAVILY_BASE_URL = (process.env.TAVILY_BASE_URL || 'https://api.tavily.com').replace(/\/+$/, '');
 
 const MAX_BODY = 20 * 1024 * 1024; // 20 MB
 const MAX_UPLOAD = 15 * 1024 * 1024; // 15 MB
@@ -285,11 +295,17 @@ function needCredits(res, user, cost) {
    de campeão. O app pode mandar o contexto da conversa (opcional):
    pergunta de continuação curta ("e quem ganhou?") herda as palavras da
    pergunta anterior. Tudo com prazo total de 15 s, para não demorar. */
-const SEARCH_UA = 'FDOeditar/1.7.6 (https://github.com/ffenomeno20-boop/fdoeditar-servidor)';
+const SEARCH_UA = 'FDOeditar/1.7.8 (https://github.com/ffenomeno20-boop/fdoeditar-servidor)';
 function fetchTimeout(url, ms, headers) {
   const c = new AbortController();
   const t = setTimeout(function () { c.abort(); }, ms);
   return fetch(url, { signal: c.signal, headers: headers || {} }).finally(function () { clearTimeout(t); });
+}
+/* Como o fetchTimeout, mas POST com corpo JSON — para a API do Tavily. */
+function fetchPostTimeout(url, ms, headers, body) {
+  const c = new AbortController();
+  const t = setTimeout(function () { c.abort(); }, ms);
+  return fetch(url, { method: 'POST', signal: c.signal, headers: headers || {}, body: body }).finally(function () { clearTimeout(t); });
 }
 function stripTags(s) {
   return String(s || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
@@ -593,6 +609,32 @@ async function ddgSearch(q, ms) {
   if (!r.ok) return [];
   return parseDdgLite(await r.text());
 }
+/* v1.7.8 — Tavily (API de pesquisa feita para IA), confirmado na
+   documentação oficial (https://docs.tavily.com/documentation/api-reference/endpoint/search):
+   POST https://api.tavily.com/search com "Authorization: Bearer <chave>"
+   e corpo { query, search_depth: "basic", max_results: 5,
+   include_answer: false }. A resposta traz
+   { results: [{ title, url, content, score, ... }] } — o "content" é o
+   resumo da página e vira o snippet. Sem a chave, devolve [] na hora
+   (o servidor nem chama a API). Erro de rede, chave inválida ou
+   resposta estranha também devolvem [] — nunca estoura a pesquisa. */
+async function tavilySearch(q, ms) {
+  if (!TAVILY_KEY) return [];
+  let r;
+  try {
+    r = await fetchPostTimeout(TAVILY_BASE_URL + '/search', ms || 4000, {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + TAVILY_KEY
+    }, JSON.stringify({ query: q, search_depth: 'basic', max_results: 5, include_answer: false }));
+  } catch (e) { return []; }
+  if (!r.ok) return [];
+  let j;
+  try { j = await r.json(); } catch (e) { return []; }
+  const list = (j && Array.isArray(j.results)) ? j.results : [];
+  return list.slice(0, 5).map(function (x) {
+    return { title: cleanText(x.title), url: String(x.url || ''), snippet: cleanText(x.content || x.snippet || '') };
+  }).filter(function (x) { return x.title && x.url; });
+}
 /* v1.7.5: tenta a pergunta de MAIS DE UM JEITO e junta os resultados
    (sem repetir), em vez de parar na primeira fonte. Ordem: para cada
    variante, Google Notícias RSS e depois Bing RSS; depois Wikipédia e
@@ -695,6 +737,25 @@ async function webSearch(q, context) {
       }));
     });
   }
+  /* v1.7.8 — Tavily PRIMEIRO, quando a chave existe: as variantes da
+     pergunta vão em paralelo para a API (4 s no máximo cada), com o
+     mesmo filtro de antes. O Tavily é uma API de verdade, feita para
+     IA, então o resultado dele não precisa da regra do título do Bing.
+     Se já respondeu bem (3+ resultados, e campeão falando de campeão),
+     nem tenta o resto — economiza tempo e crédito. Se trouxe pouco ou
+     nada, a pesquisa antiga continua por baixo e completa (ou assume).
+     Sem a chave, pula direto para a pesquisa antiga. */
+  if (TAVILY_KEY && variants.length && timeLeft() > 500) {
+    const tMs = function () { return Math.max(500, Math.min(4000, timeLeft())); };
+    const tDone = await Promise.all(variants.map(function (v) {
+      return tavilySearch(v.query, tMs()).catch(function () { return []; })
+        .then(function (res) { return { v: v, res: res }; });
+    }));
+    tDone.forEach(function (d) {
+      addAll(d.res.filter(function (r) { return passFilter(r, d.v.keywords); }));
+    });
+    if (goodEnough()) return merged.slice(0, 7);
+  }
   /* v1.7.6: pergunta de fato (contagem ou placar/resultado) — a notícia
      do dia quase nunca traz a resposta; a Wikipédia, sim. Por isso ela
      já entra na 1ª onda, em paralelo com as notícias. */
@@ -748,7 +809,8 @@ const server = http.createServer(async function (req, res) {
     if (req.method === 'GET' && pathname === '/health') {
       return send(res, 200, {
         ok: true, version: VERSION,
-        gemini: GEMINI_KEY.length > 0, pollo: POLLO_KEY.length > 0, a2e: A2E_KEY.length > 0
+        gemini: GEMINI_KEY.length > 0, pollo: POLLO_KEY.length > 0, a2e: A2E_KEY.length > 0,
+        tavily: TAVILY_KEY.length > 0
       });
     }
 
@@ -940,5 +1002,6 @@ server.listen(PORT, function () {
     + ' | Gemini: ' + (GEMINI_KEY ? 'OK' : 'AUSENTE')
     + ' | Pollo: ' + (POLLO_KEY ? 'OK' : 'AUSENTE')
     + ' | A2E: ' + (A2E_KEY ? 'OK' : 'AUSENTE')
+    + ' | Tavily: ' + (TAVILY_KEY ? 'OK' : 'AUSENTE')
     + ' | Admin: ' + (ADMIN_TOKEN ? 'OK' : 'DESLIGADO'));
 });
