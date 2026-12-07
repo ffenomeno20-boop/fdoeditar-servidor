@@ -26,7 +26,7 @@ const crypto = require('crypto');
 const { URL } = require('url');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.7.2';
+const VERSION = '1.7.3';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
@@ -257,13 +257,22 @@ function needCredits(res, user, cost) {
 }
 
 /* ---------------- pesquisa na internet (grátis, sem chave) ----------------
-   v1.7.2: a pesquisa do Google dentro do Gemini é paga (precisa de cobrança
-   ativa no Google) e não funciona com a chave grátis do Fernando — por isso
-   o chat sempre caía no aviso de desatualizada. Agora o SERVIDOR pesquisa
-   sozinho (DuckDuckGo Lite e, se falhar, Wikipédia) e devolve os resultados
-   para o app; o Gemini só responde com base neles. Custo: 0 créditos.
-   Nunca devolve 500 por causa da pesquisa: sem resultado, devolve []. */
-const SEARCH_UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+   v1.7.3: a v1.7.2 não achava nada porque as duas fontes falham a partir de
+   IPs de servidor: o DuckDuckGo Lite devolve página anti-robô (HTTP 202, sem
+   resultados) e a Wikipédia limita (HTTP 429) com User-Agent genérico de
+   navegador. Testado ao vivo: o Bing RSS devolve lixo para perguntas de
+   notícia (controlador PID, Copa Airlines, Yahoo Mail) e NÃO pode ser a
+   primeira fonte — por isso a ordem aqui é: 1) Google Notícias RSS, 2) Bing
+   RSS, 3) Wikipédia (com User-Agent próprio, que a Wikimedia aceita),
+   4) DuckDuckGo Lite (último recurso). A busca de notícias usa só as
+   palavras-chave da pergunta + o ano atual (ex.: "copa brasil campeao
+   2026"), porque a pergunta inteira ("qual time foi campeão recentemente
+   ...") faz o ranking piorar. Para na primeira fonte com resultado
+   RELEVANTE (título/resumo contém uma palavra-chave da pergunta). Cada
+   fonte tem 5 s de limite; o pior caso fica em ~24 s, e o caso normal em
+   1-2 s. Custo: 0 créditos. Nunca devolve 500 por causa da pesquisa: sem
+   resultado, devolve []. */
+const SEARCH_UA = 'FDOeditar/1.7.3 (https://github.com/ffenomeno20-boop/fdoeditar-servidor)';
 function fetchTimeout(url, ms, headers) {
   const c = new AbortController();
   const t = setTimeout(function () { c.abort(); }, ms);
@@ -280,6 +289,72 @@ function decodeEntities(s) {
     .replace(/&#x([0-9a-fA-F]+);/g, function (m, n) { return String.fromCharCode(parseInt(n, 16)); });
 }
 function cleanText(s) { return decodeEntities(stripTags(s)).slice(0, 400); }
+/* Tira acentos e deixa minúsculo, para comparar "grêmio" com "gremio". */
+function norm(s) {
+  return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+const STOPWORDS = {
+  qual: 1, quais: 1, quem: 1, como: 1, quando: 1, onde: 1, para: 1, pela: 1, pelo: 1,
+  com: 1, sem: 1, foi: 1, foram: 1, essa: 1, esse: 1, esta: 1, este: 1, isso: 1,
+  sobre: 1, ontem: 1, hoje: 1, mais: 1, muito: 1, ainda: 1, entao: 1, porque: 1,
+  nao: 1, sim: 1, seu: 1, sua: 1, seus: 1, suas: 1, dos: 1, das: 1, aos: 1, uma: 1,
+  uns: 1, umas: 1, era: 1, sao: 1, esta: 1, estao: 1, vai: 1, vou: 1, pode: 1,
+  podem: 1, deve: 1, fazer: 1, saber: 1, dizer: 1, vez: 1, vezes: 1, depois: 1,
+  antes: 1, entre: 1, ate: 1, nos: 1, nas: 1, por: 1, que: 1, de: 1, do: 1, da: 1,
+  em: 1, no: 1, na: 1, os: 1, as: 1, o: 1, a: 1, e: 1, ou: 1, se: 1, ao: 1, time: 1,
+  jogo: 1, jogos: 1, contra: 1, jogou: 1, jogaram: 1, ano: 1, anos: 1,
+  recente: 1, recentemente: 1, atual: 1, atualmente: 1, ultimo: 1, ultima: 1,
+  ultimos: 1, ultimas: 1
+};
+/* Palavras-chave da pergunta: palavras com 4+ letras que não são comuns.
+   Ex.: "Qual time foi campeão recentemente da copa do Brasil" ->
+   ["campeao", "recentemente", "copa", "brasil"]. */
+function extractKeywords(q) {
+  const words = norm(q).split(/[^a-z0-9]+/).filter(function (w) { return w.length >= 4 && !STOPWORDS[w]; });
+  const out = [];
+  words.forEach(function (w) { if (out.indexOf(w) < 0) out.push(w); });
+  return out;
+}
+/* Um resultado só vale se o título ou o resumo trouxer pelo menos uma
+   palavra-chave da pergunta. Isso descarta o lixo que o Bing às vezes
+   devolve (ex.: anúncio de e-mail) e deixa a busca passar para a próxima
+   fonte em vez de responder com coisa errada. */
+function isRelevant(r, keywords) {
+  if (!keywords.length) return true;
+  const hay = norm((r.title || '') + ' ' + (r.snippet || ''));
+  return keywords.some(function (k) { return hay.indexOf(k) >= 0; });
+}
+function rssTag(block, tag) {
+  const m = new RegExp('<' + tag + '>([\\s\\S]*?)</' + tag + '>', 'i').exec(block);
+  if (!m) return '';
+  return cleanText(m[1].replace(/<!\[CDATA\[|\]\]>/g, ''));
+}
+function parseRss(xml, useTitleAsSnippet) {
+  const out = [];
+  const itemRe = /<item>([\s\S]*?)<\/item>/gi;
+  let m;
+  while ((m = itemRe.exec(xml)) !== null && out.length < 5) {
+    const title = rssTag(m[1], 'title');
+    const link = rssTag(m[1], 'link');
+    if (!title) continue;
+    const snippet = useTitleAsSnippet ? title : (rssTag(m[1], 'description') || title);
+    out.push({ title: title, url: link, snippet: snippet });
+  }
+  return out;
+}
+async function bingRss(q) {
+  const u = 'https://www.bing.com/search?q=' + encodeURIComponent(q) + '&format=rss';
+  const r = await fetchTimeout(u, 5000, { 'User-Agent': SEARCH_UA });
+  if (!r.ok) return [];
+  return parseRss(await r.text(), false);
+}
+async function googleNewsRss(q) {
+  const u = 'https://news.google.com/rss/search?q=' + encodeURIComponent(q) + '&hl=pt-BR&gl=BR&ceid=BR:pt-419';
+  const r = await fetchTimeout(u, 5000, { 'User-Agent': SEARCH_UA });
+  if (!r.ok) return [];
+  /* A descrição do Google Notícias só traz links; o título é o resumo. */
+  return parseRss(await r.text(), true);
+}
 function ddgRealUrl(href) {
   let h = String(href || '').trim();
   const m = /[?&]uddg=([^&]+)/.exec(h);
@@ -309,7 +384,7 @@ function parseDdgLite(html) {
 }
 async function wikiSearch(q) {
   const u = 'https://pt.wikipedia.org/w/api.php?action=query&list=search&srsearch=' + encodeURIComponent(q) + '&srlimit=3&format=json';
-  const r = await fetchTimeout(u, 8000, { 'User-Agent': SEARCH_UA });
+  const r = await fetchTimeout(u, 5000, { 'User-Agent': SEARCH_UA });
   if (!r.ok) return [];
   const j = await r.json();
   const list = ((j.query || {}).search) || [];
@@ -320,7 +395,7 @@ async function wikiSearch(q) {
   if (out.length) {
     try {
       const eu = 'https://pt.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&exintro=1&titles=' + encodeURIComponent(out[0].title) + '&format=json';
-      const er = await fetchTimeout(eu, 6000, { 'User-Agent': SEARCH_UA });
+      const er = await fetchTimeout(eu, 4000, { 'User-Agent': SEARCH_UA });
       if (er.ok) {
         const ej = await er.json();
         const pages = ((ej.query || {}).pages) || {};
@@ -332,15 +407,31 @@ async function wikiSearch(q) {
   }
   return out;
 }
+async function ddgSearch(q) {
+  const r = await fetchTimeout('https://lite.duckduckgo.com/lite/?q=' + encodeURIComponent(q), 5000, { 'User-Agent': SEARCH_UA });
+  if (!r.ok) return [];
+  return parseDdgLite(await r.text());
+}
 async function webSearch(q) {
-  try {
-    const r = await fetchTimeout('https://lite.duckduckgo.com/lite/?q=' + encodeURIComponent(q), 8000, { 'User-Agent': SEARCH_UA });
-    if (r.ok) {
-      const res = parseDdgLite(await r.text());
-      if (res.length) return res;
-    }
-  } catch (e) { /* cai para a Wikipédia */ }
-  try { return await wikiSearch(q); } catch (e) { return []; }
+  const kw = extractKeywords(q);
+  /* Consulta de notícias: só palavras-chave + ano atual (se a pergunta já
+     trouxer um ano, usa o dela). Ex.: "copa brasil campeao 2026". */
+  const hasYear = /\b(19|20)\d{2}\b/.test(q);
+  const newsQ = (kw.join(' ') || q) + (hasYear ? '' : ' ' + new Date().getFullYear());
+  const steps = [
+    function () { return googleNewsRss(newsQ); },
+    function () { return bingRss(newsQ); },
+    function () { return wikiSearch(q); },
+    function () { return ddgSearch(q); }
+  ];
+  for (let i = 0; i < steps.length; i++) {
+    try {
+      const res = await steps[i]();
+      const rel = res.filter(function (r) { return isRelevant(r, kw); });
+      if (rel.length) return rel.slice(0, 5);
+    } catch (e) { /* próxima fonte */ }
+  }
+  return [];
 }
 
 /* ---------------- rotas ---------------- */
