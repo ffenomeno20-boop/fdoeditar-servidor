@@ -26,7 +26,7 @@ const crypto = require('crypto');
 const { URL } = require('url');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.5';
+const VERSION = '1.7.2';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
@@ -256,6 +256,93 @@ function needCredits(res, user, cost) {
   return true;
 }
 
+/* ---------------- pesquisa na internet (grátis, sem chave) ----------------
+   v1.7.2: a pesquisa do Google dentro do Gemini é paga (precisa de cobrança
+   ativa no Google) e não funciona com a chave grátis do Fernando — por isso
+   o chat sempre caía no aviso de desatualizada. Agora o SERVIDOR pesquisa
+   sozinho (DuckDuckGo Lite e, se falhar, Wikipédia) e devolve os resultados
+   para o app; o Gemini só responde com base neles. Custo: 0 créditos.
+   Nunca devolve 500 por causa da pesquisa: sem resultado, devolve []. */
+const SEARCH_UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+function fetchTimeout(url, ms, headers) {
+  const c = new AbortController();
+  const t = setTimeout(function () { c.abort(); }, ms);
+  return fetch(url, { signal: c.signal, headers: headers || {} }).finally(function () { clearTimeout(t); });
+}
+function stripTags(s) {
+  return String(s || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function decodeEntities(s) {
+  return String(s || '')
+    .replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;|&apos;|&#x27;/g, "'")
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, function (m, n) { return String.fromCharCode(Number(n)); })
+    .replace(/&#x([0-9a-fA-F]+);/g, function (m, n) { return String.fromCharCode(parseInt(n, 16)); });
+}
+function cleanText(s) { return decodeEntities(stripTags(s)).slice(0, 400); }
+function ddgRealUrl(href) {
+  let h = String(href || '').trim();
+  const m = /[?&]uddg=([^&]+)/.exec(h);
+  if (m) { try { return decodeURIComponent(m[1]); } catch (e) { /* usa o original */ } }
+  if (h.indexOf('//') === 0) h = 'https:' + h;
+  return h;
+}
+function parseDdgLite(html) {
+  const out = [];
+  const links = [];
+  const linkRe = /<a\b[^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = linkRe.exec(html)) !== null) {
+    if (m[0].indexOf('result-link') < 0) continue;
+    const hm = /href=["']([^"']+)["']/.exec(m[0]);
+    if (!hm) continue;
+    links.push({ title: cleanText(m[1]), url: ddgRealUrl(hm[1]) });
+  }
+  const snips = [];
+  const snipRe = /<td\b[^>]*class=["']result-snippet["'][^>]*>([\s\S]*?)<\/td>/gi;
+  while ((m = snipRe.exec(html)) !== null) snips.push(cleanText(m[1]));
+  for (let i = 0; i < links.length && out.length < 5; i++) {
+    if (!links[i].title) continue;
+    out.push({ title: links[i].title, url: links[i].url, snippet: snips[i] || '' });
+  }
+  return out;
+}
+async function wikiSearch(q) {
+  const u = 'https://pt.wikipedia.org/w/api.php?action=query&list=search&srsearch=' + encodeURIComponent(q) + '&srlimit=3&format=json';
+  const r = await fetchTimeout(u, 8000, { 'User-Agent': SEARCH_UA });
+  if (!r.ok) return [];
+  const j = await r.json();
+  const list = ((j.query || {}).search) || [];
+  const out = list.slice(0, 3).map(function (s) {
+    return { title: s.title, url: 'https://pt.wikipedia.org/wiki/' + encodeURIComponent(String(s.title).replace(/ /g, '_')), snippet: cleanText(s.snippet) };
+  });
+  /* Enriquecimento: o resumo do 1º artigo costuma dizer quem ganhou. */
+  if (out.length) {
+    try {
+      const eu = 'https://pt.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&exintro=1&titles=' + encodeURIComponent(out[0].title) + '&format=json';
+      const er = await fetchTimeout(eu, 6000, { 'User-Agent': SEARCH_UA });
+      if (er.ok) {
+        const ej = await er.json();
+        const pages = ((ej.query || {}).pages) || {};
+        const first = pages[Object.keys(pages)[0]];
+        const ext = String((first && first.extract) || '').replace(/\s+/g, ' ').trim().slice(0, 600);
+        if (ext) out[0].snippet = ext;
+      }
+    } catch (e) { /* mantém o resumo da busca */ }
+  }
+  return out;
+}
+async function webSearch(q) {
+  try {
+    const r = await fetchTimeout('https://lite.duckduckgo.com/lite/?q=' + encodeURIComponent(q), 8000, { 'User-Agent': SEARCH_UA });
+    if (r.ok) {
+      const res = parseDdgLite(await r.text());
+      if (res.length) return res;
+    }
+  } catch (e) { /* cai para a Wikipédia */ }
+  try { return await wikiSearch(q); } catch (e) { return []; }
+}
+
 /* ---------------- rotas ---------------- */
 const server = http.createServer(async function (req, res) {
   const t0 = Date.now();
@@ -335,6 +422,19 @@ const server = http.createServer(async function (req, res) {
 
     if (pathname === '/api/me' && req.method === 'GET') {
       return send(res, 200, { id: user.id, name: user.name, email: user.email, credits: user.credits });
+    }
+
+    /* --- pesquisa na internet (grátis; a resposta do Gemini continua custando 1 crédito) --- */
+    if (pathname === '/api/websearch' && req.method === 'POST') {
+      try {
+        const b = await readJson(req);
+        const q = String(b.q || '').trim().slice(0, 200);
+        if (!q) return send(res, 200, { results: [] });
+        const results = await webSearch(q);
+        return send(res, 200, { results: results });
+      } catch (e) {
+        return send(res, 200, { results: [] });
+      }
     }
     if (pathname === '/api/prices' && req.method === 'GET') {
       const packs = Object.keys(PACKS).map(function (k) { return { credits: Number(k), price: PACKS[k] }; });
