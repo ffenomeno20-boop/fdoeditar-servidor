@@ -26,7 +26,7 @@ const crypto = require('crypto');
 const { URL } = require('url');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.7.5';
+const VERSION = '1.7.6';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
@@ -285,7 +285,7 @@ function needCredits(res, user, cost) {
    de campeão. O app pode mandar o contexto da conversa (opcional):
    pergunta de continuação curta ("e quem ganhou?") herda as palavras da
    pergunta anterior. Tudo com prazo total de 15 s, para não demorar. */
-const SEARCH_UA = 'FDOeditar/1.7.5 (https://github.com/ffenomeno20-boop/fdoeditar-servidor)';
+const SEARCH_UA = 'FDOeditar/1.7.6 (https://github.com/ffenomeno20-boop/fdoeditar-servidor)';
 function fetchTimeout(url, ms, headers) {
   const c = new AbortController();
   const t = setTimeout(function () { c.abort(); }, ms);
@@ -330,6 +330,16 @@ function extractKeywords(q) {
   words.forEach(function (w) { if (out.indexOf(w) < 0) out.push(w); });
   return out;
 }
+/* Uma palavra-chave aparece no título/resumo? Genérico: "campeao" vale
+   também para "campeões" (plural) e "campeã" — ex.: "Barcelona conquista
+   29º título espanhol; veja lista de campeões" fala do campeão espanhol
+   sem trazer a palavra "campeão" exata. Sem isso o filtro exigente
+   descartava a resposta certa do campeonato espanhol. */
+function keywordHit(hay, k) {
+  if (hay.indexOf(k) >= 0) return true;
+  if (k === 'campeao') return hay.indexOf('campeoes') >= 0 || hay.indexOf('campea') >= 0;
+  return false;
+}
 /* Um resultado só vale se o título ou o resumo trouxer pelo menos uma
    palavra-chave da pergunta. Isso descarta o lixo que o Bing às vezes
    devolve (ex.: anúncio de e-mail) e deixa a busca passar para a próxima
@@ -337,13 +347,13 @@ function extractKeywords(q) {
 function isRelevant(r, keywords) {
   if (!keywords.length) return true;
   const hay = norm((r.title || '') + ' ' + (r.snippet || ''));
-  return keywords.some(function (k) { return hay.indexOf(k) >= 0; });
+  return keywords.some(function (k) { return keywordHit(hay, k); });
 }
 /* Quantas palavras-chave o resultado traz. */
 function matchCount(r, keywords) {
   const hay = norm((r.title || '') + ' ' + (r.snippet || ''));
   let n = 0;
-  keywords.forEach(function (k) { if (hay.indexOf(k) >= 0) n++; });
+  keywords.forEach(function (k) { if (keywordHit(hay, k)) n++; });
   return n;
 }
 /* v1.7.5 — versão exigente: com 2+ palavras-chave, o resultado tem que
@@ -366,13 +376,44 @@ function looksLikeChampionAnswer(r) {
    nome da competição, que vale para qualquer ano e qualquer campeão.
    Ex.: "campeão brasileiro" (sem "copa") também vira "brasileirao" e
    "campeonato brasileiro", que é o jeito que o Google Notícias acha o
-   campeão do Brasileirão em vez da notícia da Copa do Brasil. */
+   campeão do Brasileirão em vez da notícia da Copa do Brasil.
+   v1.7.6: as outras ligas também — "campeão do campeonato espanhol"
+   vira "La Liga", "campeão inglês" vira "Premier League" etc. Só o nome
+   da liga, nunca o nome de um time ou da resposta. */
 const CHAMPION_SYNONYMS = [
   { re: /campeao brasileiro/, notRe: /copa/, alts: ['brasileirao', 'campeonato brasileiro'] },
   { re: /campeao da copa|campeao copa/, notRe: null, alts: ['copa do brasil'] },
   { re: /campeao da libertadores|campeao libertadores/, notRe: null, alts: ['libertadores'] },
-  { re: /campeao mundial/, notRe: null, alts: ['mundial de clubes'] }
+  { re: /campeao mundial/, notRe: null, alts: ['mundial de clubes'] },
+  { re: /campeao espanhol|campeonato espanhol/, notRe: null, alts: ['la liga'] },
+  { re: /campeao ingles|campeonato ingles/, notRe: null, alts: ['premier league'] },
+  { re: /campeao italiano|campeonato italiano/, notRe: null, alts: ['serie a'] },
+  { re: /campeao alemao|campeonato alemao/, notRe: null, alts: ['bundesliga'] },
+  { re: /campeao frances|campeonato frances/, notRe: null, alts: ['ligue 1'] },
+  { re: /campeao portugues|campeonato portugues/, notRe: null, alts: ['primeira liga'] }
 ];
+/* v1.7.6 — palavras de assunto (competição/evento) que podem vir do
+   contexto da conversa. Genéricas: só o nome da competição, nenhum time.
+   Ex.: "Qual o time que jogou contra o Palmeiras" depois de ela ter
+   dito que o Palmeiras foi campeão da Libertadores — o "Libertadores"
+   só existe na resposta dela, não na pergunta. */
+const TOPIC_WORDS = ['libertadores', 'copa', 'brasileirao', 'brasileiro', 'mundial', 'champions', 'sul-americana', 'sulamericana', 'recopa', 'intercontinental', 'campeonato', 'serie'];
+/* Assunto da conversa: palavras de TOPIC_WORDS que aparecem nas últimas
+   trocas do contexto — perguntas do usuário E respostas dela (linhas
+   "Usuário:" e "FDOeditar:"). Lê da troca mais recente para a mais
+   antiga, no máximo 3. "Copa" sozinha não vale quando a mesma fala traz
+   "Libertadores" ("Copa Libertadores" não é a Copa do Brasil). */
+function contextTopicKeywords(context) {
+  const lines = String(context || '').split('\n');
+  const found = [];
+  for (let i = lines.length - 1; i >= 0 && found.length < 3; i--) {
+    const lineKw = extractKeywords(lines[i].replace(/^\s*(usuario|fdoeditar)\s*:/i, ''));
+    let topics = lineKw.filter(function (w) { return TOPIC_WORDS.indexOf(w) >= 0; });
+    if (topics.indexOf('libertadores') >= 0) topics = topics.filter(function (w) { return w !== 'copa'; });
+    topics.forEach(function (w) { if (found.indexOf(w) < 0) found.push(w); });
+  }
+  return found.slice(0, 3);
+}
 /* Palavras-chave da última PERGUNTA do usuário no contexto da conversa
    (linha "Usuário: ..."). Se não houver linha de usuário, usa o contexto
    inteiro. Serve para pergunta de continuação curta herdar o assunto da
@@ -396,15 +437,33 @@ function contextQuestionKeywords(context) {
    de 2 palavras-chave (ex.: "e quem ganhou?"), ela herda as palavras da
    pergunta anterior, para procurar sobre o assunto que já estavam
    falando. Pergunta com assunto próprio não herda nada — o contexto não
-   pode puxar a busca para a competição errada. */
+   pode puxar a busca para a competição errada.
+   v1.7.6: o assunto também pode vir da RESPOSTA dela (não só da pergunta
+   anterior): "Qual o time que jogou contra o Palmeiras" depois de ela
+   ter dito que o Palmeiras foi campeão da Libertadores — o "Libertadores"
+   só existe na resposta. E pergunta sobre adversário ("contra",
+   "enfrentou", "jogou") ganha uma variante com o assunto + "adversario",
+   que é a consulta que devolve quem foi o adversário na final. */
 function searchVariants(q, context) {
   const kw = extractKeywords(q);
   const m = /\b(19|20)\d{2}\b/.exec(String(q || ''));
   const year = m ? m[0] : String(new Date().getFullYear());
   const ctxKw = contextQuestionKeywords(context);
+  const topicKw = contextTopicKeywords(context);
+  const nq = norm(q);
+  /* A pergunta já traz o assunto (ex.: "Libertadores")? Se sim, não
+     herda assunto nenhum — o contexto não pode puxar para outra
+     competição. Se não traz, herda o assunto da conversa. */
+  const hasOwnTopic = TOPIC_WORDS.some(function (w) { return nq.indexOf(w) >= 0; });
   let baseKw = kw.slice();
   if (baseKw.length < 2 && ctxKw.length) {
     ctxKw.slice(0, 3).forEach(function (w) { if (baseKw.indexOf(w) < 0) baseKw.push(w); });
+  }
+  /* v1.7.6: pergunta vaga de continuação sem assunto próprio (ex.:
+     "Qual o time que jogou contra o Palmeiras") herda o assunto das
+     últimas trocas — que pode estar só na resposta dela. */
+  if (!hasOwnTopic && topicKw.length) {
+    topicKw.forEach(function (w) { if (baseKw.indexOf(w) < 0) baseKw.push(w); });
   }
   const variants = [];
   function push(query, keywords) {
@@ -413,8 +472,21 @@ function searchVariants(q, context) {
     if (variants.some(function (v) { return v.query === vq; })) return;
     variants.push({ query: vq, keywords: keywords });
   }
+  /* v1.7.6: pergunta sobre adversário ("contra", "enfrentou", "jogou"):
+     a variante com o assunto + "adversario" vai PRIMEIRO, porque é ela
+     que devolve quem foi o adversário na final (ex.: "palmeiras campeao
+     libertadores 2026 adversario" → Estudiantes). Ela é montada só com
+     as palavras da pergunta que também aparecem no contexto + o assunto
+     herdado — sem os verbos ("enfrentou", "ganhar"), que só atrapalham
+     a consulta. Sem inventar adversário: se a pesquisa não trouxer
+     ninguém, a resposta continua sendo "não sei". */
+  const isOpponentQ = /contra|enfrent|jogou|jogaram|adversar|oponente|rival/.test(nq);
+  if (isOpponentQ) {
+    const ctxAllKw = extractKeywords(context || '');
+    const coreKw = baseKw.filter(function (w) { return ctxAllKw.indexOf(w) >= 0 || topicKw.indexOf(w) >= 0; });
+    if (coreKw.length) push(coreKw.join(' ') + ' ' + year + ' adversario', coreKw);
+  }
   push((baseKw.join(' ') || q) + ' ' + year, baseKw);
-  const nq = norm(q);
   CHAMPION_SYNONYMS.forEach(function (s) {
     if (s.re.test(nq) && (!s.notRe || !s.notRe.test(nq))) {
       s.alts.forEach(function (a) {
@@ -494,19 +566,25 @@ async function wikiSearch(q, ms) {
   const out = list.slice(0, 3).map(function (s) {
     return { title: s.title, url: 'https://pt.wikipedia.org/wiki/' + encodeURIComponent(String(s.title).replace(/ /g, '_')), snippet: cleanText(s.snippet) };
   });
-  /* Enriquecimento: o resumo do 1º artigo costuma dizer quem ganhou. */
+  /* Enriquecimento: o resumo de CADA artigo (não só do 1º) — ex.: para
+     "quantos títulos da Libertadores tem o Palmeiras", o artigo
+     "Títulos da Sociedade Esportiva Palmeiras" lista as Libertadores de
+     1999, 2020, 2021 e 2026, e é ele que permite contar 4. Se só o 1º
+     artigo fosse enriquecido, a resposta podia ficar de fora. */
   if (out.length) {
-    try {
-      const eu = 'https://pt.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&exintro=1&titles=' + encodeURIComponent(out[0].title) + '&format=json';
-      const er = await fetchTimeout(eu, 4000, { 'User-Agent': SEARCH_UA });
-      if (er.ok) {
-        const ej = await er.json();
-        const pages = ((ej.query || {}).pages) || {};
-        const first = pages[Object.keys(pages)[0]];
-        const ext = String((first && first.extract) || '').replace(/\s+/g, ' ').trim().slice(0, 600);
-        if (ext) out[0].snippet = ext;
-      }
-    } catch (e) { /* mantém o resumo da busca */ }
+    await Promise.all(out.map(async function (art) {
+      try {
+        const eu = 'https://pt.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&exintro=1&titles=' + encodeURIComponent(art.title) + '&format=json';
+        const er = await fetchTimeout(eu, 4000, { 'User-Agent': SEARCH_UA });
+        if (er.ok) {
+          const ej = await er.json();
+          const pages = ((ej.query || {}).pages) || {};
+          const first = pages[Object.keys(pages)[0]];
+          const ext = String((first && first.extract) || '').replace(/\s+/g, ' ').trim().slice(0, 600);
+          if (ext) art.snippet = ext;
+        }
+      } catch (e) { /* mantém o resumo da busca */ }
+    }));
   }
   return out;
 }
@@ -524,13 +602,28 @@ async function ddgSearch(q, ms) {
    tem 3 resultados e — se a pergunta for de campeão — pelo menos 1 deles
    fala de campeão. Se a fase 1 não achar nada, fase 2 (frouxa, como
    antes): vale 1 palavra-chave, Google Notícias e Bing na variante base.
-   Prazo total de 15 s: cada chamada usa no máximo 4 s e o que passar do
-   prazo é pulado, para a busca nunca demorar como na v1.7.2. */
+   v1.7.6 — VELOCIDADE: as consultas rodam EM PARALELO, em ondas
+   (1ª variante, depois as demais, depois Wikipédia + DuckDuckGo), cada
+   fonte com no máximo 3 s, e a busca para assim que já tem resposta boa
+   — em vez de tentar uma fonte de cada vez e somar 30 s quando algo
+   demorava. Prazo total continua 15 s no máximo. */
 async function webSearch(q, context) {
   const deadline = Date.now() + 15000;
   const timeLeft = function () { return deadline - Date.now(); };
-  const callMs = function () { return Math.max(500, Math.min(4000, timeLeft())); };
+  /* v1.7.6 — VELOCIDADE: cada fonte tem no máximo 3 s (era 4 s) e as
+     consultas rodam EM PARALELO, em ondas: 1ª onda = 1ª variante
+     (Google Notícias + Bing juntos); se já respondeu, para por aí e
+     nem tenta o resto. 2ª onda = demais variantes juntas. 3ª onda =
+     Wikipédia + DuckDuckGo juntos. No normal, a 1ª onda já resolve em
+     1 a 2 s. Antes era uma fonte de cada vez, uma variante de cada vez,
+     e a soma passava de 30 s quando algo demorava. */
+  const callMs = function () { return Math.max(500, Math.min(3000, timeLeft())); };
   const kw = extractKeywords(q);
+  /* v1.7.6: a Wikipédia responde melhor com as palavras do assunto, sem
+     a palavra da pergunta — "quantos" puxa o ranking para as finais
+     (2026, 2021, 2020) e o artigo de títulos, que lista as Libertadores
+     de 1999, 2020, 2021 e 2026, some da lista. */
+  const wikiQ = kw.filter(function (w) { return ['quantos', 'quantas', 'quanto', 'quanta'].indexOf(w) < 0; }).join(' ') || q;
   const variants = searchVariants(q, context);
   const isChamp = /campeao|ganhou|venceu/.test(norm(q));
   const merged = [];
@@ -551,44 +644,87 @@ async function webSearch(q, context) {
      passa no "campeão brasileiro" só por ter a palavra "campeão". Para
      pergunta comum ("quem é o presidente..."), vale 1 palavra-chave
      como antes — senão a resposta some: a notícia que diz quem é o
-     presidente nem sempre traz "presidente" e "Brasil" no título. */
-  const useStrict = isChamp;
+     presidente nem sempre traz "presidente" e "Brasil" no título.
+     v1.7.6: pergunta com ano PASSADO (ex.: campeão de 2020) também vale
+     1 palavra-chave — o índice de notícias é de coisa atual, e o artigo
+     que relembra 2020 nem sempre traz as 2 palavras no título. O rigor
+     de 2 palavras continua só para o ano atual, que é onde a notícia da
+     Copa confundia com o Brasileirão. */
+  const ym = /\b(19|20)\d{2}\b/.exec(String(q || ''));
+  const qYear = ym ? Number(ym[0]) : new Date().getFullYear();
+  const isPastYear = qYear < new Date().getFullYear();
+  const useStrict = isChamp && !isPastYear;
   const passFilter = function (r, keys) { return useStrict ? isRelevantStrict(r, keys) : isRelevant(r, keys); };
-  for (let vi = 0; vi < variants.length && timeLeft() > 500 && !goodEnough(); vi++) {
-    const v = variants[vi];
-    const sources = [googleNewsRss, bingRss];
-    for (let si = 0; si < sources.length && timeLeft() > 500 && !goodEnough(); si++) {
-      try {
-        const res = await sources[si](v.query, callMs());
-        addAll(res.filter(function (r) { return passFilter(r, v.keywords); }));
-      } catch (e) { /* próxima fonte */ }
+  /* v1.7.6 — o Bing volta e meia devolve lixo (ex.: um site italiano de
+     karatê para "presidente brasil 2026", ou a Copa Airlines para "copa
+     brasil campeao 2026"). O lixo quase nunca traz a palavra da pergunta
+     no TÍTULO — ela só aparece na descrição cheia de palavras. Por isso
+     resultado do Bing só vale se o título trouxer pelo menos uma
+     palavra-chave da pergunta. No Google Notícias o título já é o
+     resumo, então não precisa disso. */
+  function titleHasKeyword(r, keywords) {
+    const hay = norm(r.title || '');
+    return keywords.some(function (k) { return keywordHit(hay, k); });
+  }
+  /* Uma onda: todas as variantes da onda consultam Google Notícias e
+     Bing ao mesmo tempo; o filtro passado decide o que vale. Se `wiki`
+     for verdadeiro, a Wikipédia vai junto na mesma onda — é para pergunta
+     de fato ("quantos títulos...", "qual foi o placar..."), que a
+     notícia quase nunca responde direto e a enciclopédia responde
+     (ex.: o artigo de títulos do Palmeiras lista as Libertadores de
+     1999, 2020, 2021 e 2026). */
+  async function wave(vs, filterFn, wiki) {
+    const jobs = [];
+    vs.forEach(function (v) {
+      jobs.push(googleNewsRss(v.query, callMs()).catch(function () { return []; })
+        .then(function (res) { return { v: v, res: res, bing: false }; }));
+      jobs.push(bingRss(v.query, callMs()).catch(function () { return []; })
+        .then(function (res) { return { v: v, res: res, bing: true }; }));
+    });
+    if (wiki) {
+      jobs.push(wikiSearch(wikiQ, callMs()).catch(function () { return []; })
+        .then(function (res) { return { v: { keywords: kw }, res: res, bing: false, wiki: true }; }));
     }
+    const done = await Promise.all(jobs);
+    done.forEach(function (d) {
+      if (d.wiki) d.res.forEach(function (r) { r.wiki = true; });
+      addAll(d.res.filter(function (r) {
+        if (!filterFn(r, d.v.keywords)) return false;
+        if (d.bing && !titleHasKeyword(r, d.v.keywords)) return false;
+        return true;
+      }));
+    });
   }
+  /* v1.7.6: pergunta de fato (contagem ou placar/resultado) — a notícia
+     do dia quase nunca traz a resposta; a Wikipédia, sim. Por isso ela
+     já entra na 1ª onda, em paralelo com as notícias. */
+  const isFactoidQ = /quantos|quantas|placar|resultado|quanto ficou/.test(norm(q));
+  if (variants.length && timeLeft() > 500) await wave([variants[0]], passFilter, isFactoidQ);
+  if (!goodEnough() && variants.length > 1 && timeLeft() > 500) await wave(variants.slice(1), passFilter);
   if (!goodEnough() && timeLeft() > 500) {
-    try {
-      const res = await wikiSearch(q, callMs());
-      addAll(res.filter(function (r) { return passFilter(r, kw); }));
-    } catch (e) { /* próxima fonte */ }
+    const settled = await Promise.allSettled([wikiSearch(wikiQ, callMs()), ddgSearch(q, callMs())]);
+    settled.forEach(function (s) {
+      if (s.status === 'fulfilled' && Array.isArray(s.value)) {
+        addAll(s.value.filter(function (r) { return passFilter(r, kw); }));
+      }
+    });
   }
-  if (!goodEnough() && timeLeft() > 500) {
-    try {
-      const res = await ddgSearch(q, callMs());
-      addAll(res.filter(function (r) { return passFilter(r, kw); }));
-    } catch (e) { /* sem resultado */ }
+  /* v1.7.6: pergunta de fato — o resumo da Wikipédia vai logo depois da
+     1ª notícia (não em 1º, para não empurrar o placar para fora, e não
+     no fim, para não ficar fora do corte). O corte é 7 resultados, não
+     5, para caber notícia e enciclopédia juntas. */
+  if (isFactoidQ) {
+    const wikiRes = merged.filter(function (r) { return r.wiki; });
+    const newsRes = merged.filter(function (r) { return !r.wiki; });
+    merged.length = 0;
+    newsRes.slice(0, 1).concat(wikiRes, newsRes.slice(1)).forEach(function (r) { merged.push(r); });
   }
-  if (merged.length) return merged.slice(0, 5);
+  if (merged.length) return merged.slice(0, 7);
   /* Fase 2 — frouxa (não achou nada exigente): vale 1 palavra-chave. */
-  for (let vi = 0; vi < variants.length && timeLeft() > 500 && !merged.length; vi++) {
-    const v = variants[vi];
-    const sources = [googleNewsRss, bingRss];
-    for (let si = 0; si < sources.length && timeLeft() > 500 && !merged.length; si++) {
-      try {
-        const res = await sources[si](v.query, callMs());
-        addAll(res.filter(function (r) { return isRelevant(r, v.keywords); }));
-      } catch (e) { /* próxima fonte */ }
-    }
+  if (variants.length && timeLeft() > 500) {
+    await wave(variants, function (r, keys) { return isRelevant(r, keys); });
   }
-  return merged.slice(0, 5);
+  return merged.slice(0, 7);
 }
 
 /* ---------------- rotas ---------------- */
@@ -678,9 +814,10 @@ const server = http.createServer(async function (req, res) {
         const b = await readJson(req);
         const q = String(b.q || '').trim().slice(0, 200);
         if (!q) return send(res, 200, { results: [] });
-        /* v1.7.5: o app pode mandar o contexto da conversa (últimas
-           trocas, texto simples, opcional) para a busca desambiguar
-           pergunta de continuação. Sem contexto, funciona como antes. */
+        /* v1.7.6: o app pode mandar o contexto da conversa (últimas
+           trocas, texto simples, opcional — perguntas E respostas dela)
+           para a busca desambiguar pergunta de continuação. Sem contexto,
+           funciona como antes. */
         const context = String(b.context || '').slice(0, 2000);
         const results = await webSearch(q, context);
         return send(res, 200, { results: results });
