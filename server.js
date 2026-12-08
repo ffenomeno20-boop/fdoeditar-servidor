@@ -19,6 +19,12 @@
  * - Admin (confirmar pagamento Pix): defina ADMIN_TOKEN no ambiente e
  *   chame POST /api/admin/confirm-order com o cabeçalho x-admin-token.
  *   Sem ADMIN_TOKEN, a confirmação fica desligada (503).
+ * - v1.8.3 — Supabase: usuários, sessões, pedidos e configurações vivem
+ *   nas tabelas users, sessions, orders e settings do projeto FDOeditar
+ *   (ver supabase-tabelas.sql). O servidor lê SUPABASE_URL e
+ *   SUPABASE_SERVICE_ROLE_KEY do ambiente; sem as duas, usa o db.json
+ *   de antes (fallback). A chave service_role nunca aparece em resposta
+ *   nem em log.
  */
 'use strict';
 const http = require('http');
@@ -28,7 +34,12 @@ const crypto = require('crypto');
 const { URL } = require('url');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.8.0';
+const VERSION = '1.8.3';
+/* v1.8.2 — conta do dono (painel escondido com PIN, chave Pix no servidor).
+   O dono é identificado pelo e-mail; troque por OWNER_EMAIL no ambiente
+   se a conta do dono mudar. O e-mail do dono NÃO é segredo (é o login
+   dele), mas o PIN e as chaves nunca aparecem em resposta nem em log. */
+const OWNER_EMAIL = String(process.env.OWNER_EMAIL || 'ffenomeno20@gmail.com').toLowerCase();
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
@@ -90,7 +101,16 @@ const COST = {
   a2eDefault: 10
 };
 
-/* ---------------- banco simples (JSON em ./data/db.json) ---------------- */
+/* ---------------- banco de dados (db.json ou Supabase) ----------------
+   v1.8.3: os dados (usuários, sessões, pedidos, configurações) podem
+   viver no Supabase — tabelas users, sessions, orders e settings, ver
+   supabase-tabelas.sql. O servidor lê SUPABASE_URL e
+   SUPABASE_SERVICE_ROLE_KEY do ambiente (Render → Environment). Sem as
+   duas, continua no db.json exatamente como antes (fallback, igual ao
+   Tavily sem chave): o servidor nunca quebra por falta do Supabase.
+   A chave service_role NUNCA aparece em resposta nem em log — só no
+   cabeçalho Authorization das chamadas REST do servidor. /health só
+   mostra supabase:true/false. */
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 function loadDb() {
   try {
@@ -99,9 +119,10 @@ function loadDb() {
     db.users = db.users || [];
     db.sessions = db.sessions || {};
     db.orders = db.orders || [];
+    db.settings = db.settings || {};
     return db;
   } catch (e) {
-    return { users: [], sessions: {}, orders: [] };
+    return { users: [], sessions: {}, orders: [], settings: {} };
   }
 }
 let DB = loadDb();
@@ -110,34 +131,202 @@ function saveDb() {
   fs.writeFileSync(tmp, JSON.stringify(DB, null, 2), 'utf8');
   fs.renameSync(tmp, DB_FILE);
 }
-function findUserByEmail(email) {
-  return DB.users.find(function (u) { return u.email === String(email).toLowerCase(); });
+
+/* --- cliente REST do Supabase (fetch nativo, sem dependência nova) --- */
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+const SUPABASE_ON = SUPABASE_URL.length > 0 && SUPABASE_KEY.length > 0;
+function sbHeaders(extra) {
+  return Object.assign({ apikey: SUPABASE_KEY, Authorization: 'Bearer ' + SUPABASE_KEY, 'Content-Type': 'application/json' }, extra || {});
 }
-function findUserById(id) {
-  return DB.users.find(function (u) { return u.id === id; });
+async function sbReq(path, opts) {
+  const c = new AbortController();
+  const t = setTimeout(function () { c.abort(); }, 10000);
+  try {
+    const o = Object.assign({}, opts || {});
+    o.signal = c.signal;
+    o.headers = sbHeaders(o.headers);
+    if (o.body == null) delete o.body;
+    return await fetch(SUPABASE_URL + '/rest/v1/' + path, o);
+  } finally { clearTimeout(t); }
 }
+async function sbList(path) {
+  const r = await sbReq(path, { method: 'GET' });
+  if (!r.ok) throw new Error('Supabase falhou (' + r.status + ').');
+  const j = await r.json().catch(function () { return null; });
+  return Array.isArray(j) ? j : [];
+}
+async function sbOne(path) {
+  const list = await sbList(path);
+  return list.length ? list[0] : null;
+}
+async function sbWrite(path, method, body, extraHeaders) {
+  const r = await sbReq(path, { method: method, headers: extraHeaders || {}, body: body == null ? null : JSON.stringify(body) });
+  if (!r.ok) throw new Error('Supabase falhou (' + r.status + ').');
+  return r;
+}
+/* Conversão entre o objeto do app (camelCase) e a linha do Supabase
+   (snake_case, igual ao supabase-tabelas.sql). */
+function userToRow(u) {
+  return {
+    id: u.id, name: u.name, email: u.email, salt: u.salt, pass_hash: u.passHash,
+    credits: u.credits, created_at: u.createdAt,
+    recovery_salt: u.recoverySalt || null, recovery_hash: u.recoveryHash || null,
+    recovery_shown: !!u.recoveryShown,
+    owner_pin_salt: u.ownerPinSalt || null, owner_pin_hash: u.ownerPinHash || null,
+    pin_fails: u.pinFails || 0, pin_locked_until: u.pinLockedUntil || 0
+  };
+}
+function rowToUser(r) {
+  return {
+    id: r.id, name: r.name, email: r.email, salt: r.salt, passHash: r.pass_hash,
+    credits: Number(r.credits || 0), createdAt: Number(r.created_at || 0),
+    recoverySalt: r.recovery_salt || undefined, recoveryHash: r.recovery_hash || undefined,
+    recoveryShown: !!r.recovery_shown,
+    ownerPinSalt: r.owner_pin_salt || undefined, ownerPinHash: r.owner_pin_hash || undefined,
+    pinFails: Number(r.pin_fails || 0), pinLockedUntil: Number(r.pin_locked_until || 0)
+  };
+}
+function orderToRow(o) {
+  return { id: o.id, user_id: o.userId, credits: o.credits, price: o.price, status: o.status, created_at: o.createdAt, confirmed_at: o.confirmedAt || null };
+}
+function rowToOrder(r) {
+  const o = { id: r.id, userId: r.user_id, credits: Number(r.credits), price: Number(r.price), status: r.status, createdAt: Number(r.created_at) };
+  if (r.confirmed_at != null) o.confirmedAt = Number(r.confirmed_at);
+  return o;
+}
+function rowToSession(r) { return { userId: r.user_id, expires: Number(r.expires) }; }
+
+/* --- "store": a mesma interface para os dois bancos. As rotas só falam
+   com o store; o resto do servidor não sabe onde os dados vivem. --- */
+const store = {
+  /* db.json (fallback): tudo na memória + arquivo, como antes. */
+  json: {
+    async getUserByEmail(email) { return DB.users.find(function (u) { return u.email === String(email).toLowerCase(); }) || null; },
+    async getUserById(id) { return DB.users.find(function (u) { return u.id === id; }) || null; },
+    async insertUser(user) { DB.users.push(user); saveDb(); return user; },
+    async updateUser(user) { saveDb(); return user; },
+    async createSession(userId) {
+      const token = newToken();
+      DB.sessions[token] = { userId: userId, expires: Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000 };
+      saveDb();
+      return token;
+    },
+    async getSession(token) { return DB.sessions[token] || null; },
+    async deleteSession(token) { delete DB.sessions[token]; saveDb(); },
+    async deleteSessionsForUser(userId) {
+      Object.keys(DB.sessions).forEach(function (t) { if (DB.sessions[t].userId === userId) delete DB.sessions[t]; });
+      saveDb();
+    },
+    async insertOrder(order) { DB.orders.push(order); saveDb(); return order; },
+    async getOrderById(id) { return DB.orders.find(function (o) { return o.id === id; }) || null; },
+    async updateOrder(order) { saveDb(); return order; },
+    async listOrdersByUser(userId) { return DB.orders.filter(function (o) { return o.userId === userId; }); },
+    async listPendingOrders() { return DB.orders.filter(function (o) { return o.status === 'pending'; }); },
+    async getSetting(key) { return DB.settings[key] || ''; },
+    async setSetting(key, value) { DB.settings[key] = String(value); saveDb(); }
+  },
+  /* Supabase (REST): uma chamada por operação; nada fica guardado na
+     memória do servidor, então os dados sobrevivem a redeploy. */
+  sb: {
+    async getUserByEmail(email) {
+      const row = await sbOne('users?email=eq.' + encodeURIComponent(String(email).toLowerCase()) + '&select=*');
+      return row ? rowToUser(row) : null;
+    },
+    async getUserById(id) {
+      const row = await sbOne('users?id=eq.' + encodeURIComponent(id) + '&select=*');
+      return row ? rowToUser(row) : null;
+    },
+    async insertUser(user) { await sbWrite('users', 'POST', userToRow(user)); return user; },
+    async updateUser(user) { await sbWrite('users?id=eq.' + encodeURIComponent(user.id), 'PATCH', userToRow(user)); return user; },
+    async createSession(userId) {
+      const token = newToken();
+      await sbWrite('sessions', 'POST', { token: token, user_id: userId, expires: Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000 });
+      return token;
+    },
+    async getSession(token) {
+      const row = await sbOne('sessions?token=eq.' + encodeURIComponent(token) + '&select=*');
+      return row ? rowToSession(row) : null;
+    },
+    async deleteSession(token) { await sbWrite('sessions?token=eq.' + encodeURIComponent(token), 'DELETE', null); },
+    async deleteSessionsForUser(userId) { await sbWrite('sessions?user_id=eq.' + encodeURIComponent(userId), 'DELETE', null); },
+    async insertOrder(order) { await sbWrite('orders', 'POST', orderToRow(order)); return order; },
+    async getOrderById(id) {
+      const row = await sbOne('orders?id=eq.' + encodeURIComponent(id) + '&select=*');
+      return row ? rowToOrder(row) : null;
+    },
+    async updateOrder(order) { await sbWrite('orders?id=eq.' + encodeURIComponent(order.id), 'PATCH', orderToRow(order)); return order; },
+    async listOrdersByUser(userId) {
+      const rows = await sbList('orders?user_id=eq.' + encodeURIComponent(userId) + '&order=created_at.desc&select=*');
+      return rows.map(rowToOrder);
+    },
+    async listPendingOrders() {
+      const rows = await sbList('orders?status=eq.pending&order=created_at.desc&select=*');
+      return rows.map(rowToOrder);
+    },
+    async getSetting(key) {
+      const row = await sbOne('settings?key=eq.' + encodeURIComponent(key) + '&select=*');
+      return row ? String(row.value || '') : '';
+    },
+    /* Upsert pela chave primária: cria na 1ª vez e atualiza depois. */
+    async setSetting(key, value) {
+      await sbWrite('settings', 'POST', { key: key, value: String(value) }, { Prefer: 'resolution=merge-duplicates' });
+    }
+  }
+};
+const S = SUPABASE_ON ? store.sb : store.json;
+async function findUserByEmail(email) { return S.getUserByEmail(email); }
+async function findUserById(id) { return S.getUserById(id); }
 
 /* ---------------- senhas e tokens (nunca guardamos senha aberta) ---------------- */
 function hashPassword(password, salt) {
   return crypto.scryptSync(String(password), salt, 64).toString('hex');
 }
+function isOwner(user) { return !!user && String(user.email || '').toLowerCase() === OWNER_EMAIL; }
+
+/* v1.8.2 — código de recuperação da conta: 12 caracteres em 3 grupos de
+   4 (ex.: XXXX-XXXX-XXXX), sem 0/O/1/I para não confundir. Só o hash é
+   guardado; o código aparece UMA VEZ no app (na criação da conta ou no
+   primeiro login de conta antiga) e o app confirma que o dono anotou. */
+const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function newRecoveryCode() {
+  const bytes = crypto.randomBytes(12);
+  let raw = '';
+  for (let i = 0; i < 12; i++) raw += RECOVERY_ALPHABET[bytes[i] % RECOVERY_ALPHABET.length];
+  return raw.slice(0, 4) + '-' + raw.slice(4, 8) + '-' + raw.slice(8, 12);
+}
+function normRecoveryCode(code) { return String(code || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase(); }
+function setRecoveryCode(user) {
+  const code = newRecoveryCode();
+  user.recoverySalt = crypto.randomBytes(16).toString('hex');
+  user.recoveryHash = hashPassword(normRecoveryCode(code), user.recoverySalt);
+  user.recoveryShown = false;
+  return code;
+}
+function verifyRecoveryCode(user, code) {
+  if (!user || !user.recoveryHash || !user.recoverySalt) return false;
+  const norm = normRecoveryCode(code);
+  if (norm.length !== 12) return false;
+  return hashPassword(norm, user.recoverySalt) === user.recoveryHash;
+}
+function verifyPin(user, pin) {
+  if (!user || !user.ownerPinHash || !user.ownerPinSalt) return false;
+  return hashPassword(String(pin), user.ownerPinSalt) === user.ownerPinHash;
+}
 function newToken() { return crypto.randomBytes(32).toString('hex'); }
 function newId() { return crypto.randomBytes(16).toString('hex'); }
-function createSession(userId) {
-  const token = newToken();
-  DB.sessions[token] = { userId: userId, expires: Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000 };
-  saveDb();
-  return token;
+async function createSession(userId) {
+  return S.createSession(userId);
 }
-function authUser(req, urlObj) {
+async function authUser(req, urlObj) {
   const h = req.headers['authorization'] || '';
   const m = /^Bearer\s+(.+)$/.exec(h);
   let token = m ? m[1] : null;
   if (!token && urlObj) token = urlObj.searchParams.get('token');
   if (!token) return null;
-  const s = DB.sessions[token];
+  const s = await S.getSession(token);
   if (!s || s.expires < Date.now()) return null;
-  return findUserById(s.userId) || null;
+  return S.getUserById(s.userId);
 }
 
 /* ---------------- utilidades HTTP ---------------- */
@@ -225,17 +414,17 @@ async function proxyUpstream(res, upstreamUrl, method, headers, bodyBuf, charge)
   // charge: {user, cost} | null — desconta antes, devolve se a IA falhar.
   if (charge) {
     charge.user.credits -= charge.cost;
-    saveDb();
+    await S.updateUser(charge.user);
   }
   let up;
   try {
     up = await fetch(upstreamUrl, { method: method, headers: headers, body: bodyBuf });
   } catch (e) {
-    if (charge) { charge.user.credits += charge.cost; saveDb(); }
+    if (charge) { charge.user.credits += charge.cost; await S.updateUser(charge.user); }
     return err(res, 502, 'Não consegui falar com a IA. Tente de novo em instantes.');
   }
   const text = await up.text();
-  if (!up.ok && charge) { charge.user.credits += charge.cost; saveDb(); }
+  if (!up.ok && charge) { charge.user.credits += charge.cost; await S.updateUser(charge.user); }
   res.writeHead(up.status, {
     'Content-Type': up.headers.get('content-type') || 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*'
@@ -887,7 +1076,7 @@ const server = http.createServer(async function (req, res) {
       return send(res, 200, {
         ok: true, version: VERSION,
         gemini: GEMINI_KEY.length > 0, pollo: POLLO_KEY.length > 0, a2e: A2E_KEY.length > 0,
-        tavily: TAVILY_KEY.length > 0
+        tavily: TAVILY_KEY.length > 0, supabase: SUPABASE_ON
       });
     }
 
@@ -911,40 +1100,155 @@ const server = http.createServer(async function (req, res) {
       const password = String(b.password || '');
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return err(res, 400, 'E-mail inválido.');
       if (password.length < 6) return err(res, 400, 'A senha precisa de pelo menos 6 caracteres.');
-      if (findUserByEmail(email)) return err(res, 409, 'Este e-mail já tem conta. Use Entrar.');
+      if (await findUserByEmail(email)) return err(res, 409, 'Este e-mail já tem conta. Use Entrar.');
       const salt = crypto.randomBytes(16).toString('hex');
       const user = { id: newId(), name: name, email: email, salt: salt, passHash: hashPassword(password, salt), credits: 30, createdAt: Date.now() };
-      DB.users.push(user);
-      const token = createSession(user.id);
-      saveDb();
-      return send(res, 201, { token: token, user: { id: user.id, name: user.name, email: user.email, credits: user.credits } });
+      /* v1.8.2: código de recuperação — o app mostra UMA VEZ para anotar. */
+      const recoveryCode = setRecoveryCode(user);
+      await S.insertUser(user);
+      const token = await createSession(user.id);
+      return send(res, 201, { token: token, recoveryCode: recoveryCode, user: { id: user.id, name: user.name, email: user.email, credits: user.credits, isOwner: isOwner(user) } });
     }
     if (pathname === '/api/auth/login' && req.method === 'POST') {
       if (rateLimited(req, 20, 60 * 1000)) return err(res, 429, 'Muitas tentativas. Aguarde um minuto.');
       const b = await readJson(req);
-      const user = findUserByEmail(b.email || '');
+      const user = await findUserByEmail(b.email || '');
       if (!user || hashPassword(b.password || '', user.salt) !== user.passHash) return err(res, 401, 'E-mail ou senha incorretos.');
-      const token = createSession(user.id);
-      saveDb();
-      return send(res, 200, { token: token, user: { id: user.id, name: user.name, email: user.email, credits: user.credits } });
+      const token = await createSession(user.id);
+      /* v1.8.2: conta antiga sem código ganha um no primeiro login depois
+         desta versão; conta com código ainda não anotado ganha um código
+         NOVO a cada login (o antigo não anotado perde a validade), até o
+         app confirmar que o dono anotou. Só o hash é guardado — o código
+         em si nunca volta do servidor depois de anotado. */
+      let recoveryCode = null;
+      if (!user.recoveryHash || !user.recoveryShown) recoveryCode = setRecoveryCode(user);
+      await S.updateUser(user);
+      const out = { token: token, user: { id: user.id, name: user.name, email: user.email, credits: user.credits, isOwner: isOwner(user) } };
+      if (recoveryCode) out.recoveryCode = recoveryCode;
+      return send(res, 200, out);
     }
     if (pathname === '/api/auth/logout' && req.method === 'POST') {
       const h = req.headers['authorization'] || '';
       const m = /^Bearer\s+(.+)$/.exec(h);
-      if (m && DB.sessions[m[1]]) { delete DB.sessions[m[1]]; saveDb(); }
+      if (m) await S.deleteSession(m[1]);
+      return send(res, 200, { ok: true });
+    }
+    /* v1.8.2 — redefinir a senha com o código de recuperação (pública,
+       sem login). A mensagem de erro é SEMPRE a mesma, exista a conta
+       ou não, para não revelar se o e-mail tem conta. */
+    if (pathname === '/api/auth/reset-password' && req.method === 'POST') {
+      if (rateLimited(req, 20, 60 * 1000)) return err(res, 429, 'Muitas tentativas. Aguarde um minuto.');
+      const b = await readJson(req);
+      const email = String(b.email || '').trim().toLowerCase();
+      const password = String(b.password || '');
+      const user = await findUserByEmail(email);
+      const okCode = verifyRecoveryCode(user, b.code);
+      if (!user || !okCode || password.length < 6) return err(res, 400, 'Código de recuperação ou e-mail incorretos.');
+      user.salt = crypto.randomBytes(16).toString('hex');
+      user.passHash = hashPassword(password, user.salt);
+      /* Quem usou o código provou que o tem anotado — não reemitir. */
+      user.recoveryShown = true;
+      await S.deleteSessionsForUser(user.id);
+      await S.updateUser(user);
       return send(res, 200, { ok: true });
     }
 
     /* --- tudo abaixo exige login (exceto o admin do dono, que usa x-admin-token) --- */
     if (rateLimited(req, 120, 60 * 1000)) return err(res, 429, 'Muitas requisições. Aguarde um pouco.');
-    const user = authUser(req, u);
+    const user = await authUser(req, u);
     const isAdminRoute = pathname.indexOf('/api/admin/') === 0;
     if (!isAdminRoute && (pathname.indexOf('/api/') === 0 || pathname.indexOf('/gemini') === 0 || pathname.indexOf('/pollo') === 0 || pathname.indexOf('/a2e') === 0)) {
       if (!user) return err(res, 401, 'Faça login para usar a IA.');
     }
 
     if (pathname === '/api/me' && req.method === 'GET') {
-      return send(res, 200, { id: user.id, name: user.name, email: user.email, credits: user.credits });
+      return send(res, 200, { id: user.id, name: user.name, email: user.email, credits: user.credits, isOwner: isOwner(user), hasOwnerPin: !!(isOwner(user) && user.ownerPinHash) });
+    }
+
+    /* v1.8.2 — o app confirma que o dono anotou o código de recuperação
+       (a partir daí o código nunca mais volta do servidor). */
+    if (pathname === '/api/auth/recovery-ack' && req.method === 'POST') {
+      user.recoveryShown = true;
+      await S.updateUser(user);
+      return send(res, 200, { ok: true });
+    }
+    /* v1.8.2 — gerar um código de recuperação NOVO (o antigo perde a
+       validade). Exige a senha atual e login. */
+    if (pathname === '/api/auth/recovery-regenerate' && req.method === 'POST') {
+      const b = await readJson(req);
+      if (hashPassword(b.password || '', user.salt) !== user.passHash) return err(res, 401, 'Senha atual incorreta.');
+      const code = setRecoveryCode(user);
+      await S.updateUser(user);
+      return send(res, 200, { ok: true, recoveryCode: code });
+    }
+
+    /* v1.8.2 — painel do dono (PIN) e chave Pix no servidor. Só a conta
+       do dono; qualquer outra conta recebe 403. */
+    if (pathname === '/api/owner/pin-setup' && req.method === 'POST') {
+      if (!isOwner(user)) return err(res, 403, 'Acesso negado.');
+      const b = await readJson(req);
+      const pin = String(b.pin || '');
+      if (!/^\d{4}$/.test(pin)) return err(res, 400, 'O PIN precisa de 4 números.');
+      if (String(b.pinConfirm || '') !== pin) return err(res, 400, 'Os PINs não são iguais.');
+      if (user.ownerPinHash) return err(res, 409, 'O PIN já existe. Use Esqueci o PIN para trocar.');
+      user.ownerPinSalt = crypto.randomBytes(16).toString('hex');
+      user.ownerPinHash = hashPassword(pin, user.ownerPinSalt);
+      user.pinFails = 0;
+      user.pinLockedUntil = 0;
+      await S.updateUser(user);
+      return send(res, 200, { ok: true });
+    }
+    if (pathname === '/api/owner/unlock' && req.method === 'POST') {
+      if (!isOwner(user)) return err(res, 403, 'Acesso negado.');
+      if (!user.ownerPinHash) return err(res, 400, 'O PIN ainda não foi criado.');
+      if (user.pinLockedUntil && Date.now() < user.pinLockedUntil) return err(res, 429, 'PIN bloqueado por 5 minutos. Tente de novo depois.');
+      const b = await readJson(req);
+      if (!verifyPin(user, b.pin)) {
+        user.pinFails = (user.pinFails || 0) + 1;
+        if (user.pinFails >= 5) {
+          user.pinFails = 0;
+          user.pinLockedUntil = Date.now() + 5 * 60 * 1000;
+          await S.updateUser(user);
+          return err(res, 429, 'PIN bloqueado por 5 minutos. Tente de novo depois.');
+        }
+        await S.updateUser(user);
+        return err(res, 401, 'PIN incorreto.');
+      }
+      user.pinFails = 0;
+      user.pinLockedUntil = 0;
+      await S.updateUser(user);
+      return send(res, 200, { ok: true });
+    }
+    if (pathname === '/api/owner/pin-reset' && req.method === 'POST') {
+      if (!isOwner(user)) return err(res, 403, 'Acesso negado.');
+      const b = await readJson(req);
+      const pin = String(b.pin || '');
+      if (String(b.email || '').trim().toLowerCase() !== user.email) return err(res, 400, 'Código de recuperação ou e-mail incorretos.');
+      if (!verifyRecoveryCode(user, b.code)) return err(res, 400, 'Código de recuperação ou e-mail incorretos.');
+      if (!/^\d{4}$/.test(pin)) return err(res, 400, 'O PIN precisa de 4 números.');
+      if (String(b.pinConfirm || '') !== pin) return err(res, 400, 'Os PINs não são iguais.');
+      user.ownerPinSalt = crypto.randomBytes(16).toString('hex');
+      user.ownerPinHash = hashPassword(pin, user.ownerPinSalt);
+      user.pinFails = 0;
+      user.pinLockedUntil = 0;
+      /* Quem usou o código provou que o tem anotado — não reemitir. */
+      user.recoveryShown = true;
+      await S.updateUser(user);
+      return send(res, 200, { ok: true });
+    }
+    /* v1.8.2 — chave Pix do dono guardada NO SERVIDOR (tabela settings
+       do Supabase na v1.8.3; no db.json quando o Supabase não está
+       configurado). */
+    if (pathname === '/api/owner/pixkey' && req.method === 'GET') {
+      if (!isOwner(user)) return err(res, 403, 'Acesso negado.');
+      return send(res, 200, { key: (await S.getSetting('pixKey')) || '' });
+    }
+    if (pathname === '/api/owner/pixkey' && req.method === 'POST') {
+      if (!isOwner(user)) return err(res, 403, 'Acesso negado.');
+      const b = await readJson(req);
+      const key = String(b.key || '').trim().slice(0, 100);
+      await S.setSetting('pixKey', key);
+      return send(res, 200, { ok: true });
     }
 
     /* --- pesquisa na internet (grátis; a resposta do Gemini continua custando 1 crédito) --- */
@@ -988,12 +1292,16 @@ const server = http.createServer(async function (req, res) {
       const credits = Number(b.credits);
       if (!PACKS[credits]) return err(res, 400, 'Pacote inválido. Escolha 50, 100, 300 ou 1.000 créditos.');
       const order = { id: newId(), userId: user.id, credits: credits, price: PACKS[credits], status: 'pending', createdAt: Date.now() };
-      DB.orders.push(order);
-      saveDb();
-      return send(res, 201, { orderId: order.id, credits: credits, price: order.price, pixKey: PIX_KEY, status: 'pending', note: 'Pague por Pix e avise: o dono confirma o pedido e os créditos entram na sua conta.' });
+      await S.insertOrder(order);
+      /* v1.8.2: a chave Pix vem do servidor (a que o dono cadastrou no
+         painel escondido); PIX_KEY do ambiente continua como reserva;
+         sem nenhuma das duas, o app usa a chave local do aparelho. */
+      const serverPixKey = (await S.getSetting('pixKey')) || PIX_KEY;
+      return send(res, 201, { orderId: order.id, credits: credits, price: order.price, pixKey: serverPixKey, status: 'pending', note: 'Pague por Pix e avise: o dono confirma o pedido e os créditos entram na sua conta.' });
     }
     if (pathname === '/api/my-orders' && req.method === 'GET') {
-      return send(res, 200, { orders: DB.orders.filter(function (o) { return o.userId === user.id; }).map(function (o) { return { id: o.id, credits: o.credits, price: o.price, status: o.status, createdAt: o.createdAt }; }) });
+      const myOrders = await S.listOrdersByUser(user.id);
+      return send(res, 200, { orders: myOrders.map(function (o) { return { id: o.id, credits: o.credits, price: o.price, status: o.status, createdAt: o.createdAt }; }) });
     }
 
     /* --- admin do dono (confirmar Pix) --- */
@@ -1001,19 +1309,20 @@ const server = http.createServer(async function (req, res) {
       if (!ADMIN_TOKEN) return err(res, 503, 'Confirmação de pagamento desligada: configure ADMIN_TOKEN no servidor.');
       if (req.headers['x-admin-token'] !== ADMIN_TOKEN) return err(res, 403, 'Acesso negado.');
       if (pathname === '/api/admin/orders' && req.method === 'GET') {
-        return send(res, 200, { orders: DB.orders.filter(function (o) { return o.status === 'pending'; }) });
+        return send(res, 200, { orders: await S.listPendingOrders() });
       }
       if (pathname === '/api/admin/confirm-order' && req.method === 'POST') {
         const b = await readJson(req);
-        const order = DB.orders.find(function (o) { return o.id === b.orderId; });
+        const order = await S.getOrderById(b.orderId);
         if (!order) return err(res, 404, 'Pedido não encontrado.');
         if (order.status === 'confirmed') return send(res, 200, { ok: true, already: true });
-        const buyer = findUserById(order.userId);
+        const buyer = await findUserById(order.userId);
         if (!buyer) return err(res, 404, 'Usuário do pedido não encontrado.');
         order.status = 'confirmed';
         order.confirmedAt = Date.now();
         buyer.credits += order.credits;
-        saveDb();
+        await S.updateOrder(order);
+        await S.updateUser(buyer);
         return send(res, 200, { ok: true, email: buyer.email, credits: buyer.credits });
       }
       return err(res, 404, 'Rota de admin não encontrada.');
@@ -1084,5 +1393,6 @@ server.listen(PORT, function () {
     + ' | Pollo: ' + (POLLO_KEY ? 'OK' : 'AUSENTE')
     + ' | A2E: ' + (A2E_KEY ? 'OK' : 'AUSENTE')
     + ' | Tavily: ' + (TAVILY_KEY ? 'OK' : 'AUSENTE')
-    + ' | Admin: ' + (ADMIN_TOKEN ? 'OK' : 'DESLIGADO'));
+    + ' | Admin: ' + (ADMIN_TOKEN ? 'OK' : 'DESLIGADO')
+    + ' | Supabase: ' + (SUPABASE_ON ? 'OK' : 'AUSENTE'));
 });
