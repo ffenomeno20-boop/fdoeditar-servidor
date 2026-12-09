@@ -19,11 +19,12 @@
  * - Admin (confirmar pagamento Pix): defina ADMIN_TOKEN no ambiente e
  *   chame POST /api/admin/confirm-order com o cabeçalho x-admin-token.
  *   Sem ADMIN_TOKEN, a confirmação fica desligada (503).
- * - v1.8.4 — Mercado Pago (Pix automático): com MP_ACCESS_TOKEN no
- *   ambiente, /api/buy cria o Pix no Mercado Pago e devolve o QR Code
- *   e o copia e cola do MP; o webhook /api/mp/webhook confirma o
+ * - v1.8.5 — Mercado Pago (Pix automático, SÓ ele): com MP_ACCESS_TOKEN
+ *   no ambiente, /api/buy cria o Pix no Mercado Pago e devolve o QR
+ *   Code e o copia e cola do MP; o webhook /api/mp/webhook confirma o
  *   pagamento e libera os créditos sozinhos. Sem o token, ou se o MP
- *   falhar, a compra continua no Pix manual de antes (chave do dono).
+ *   falhar, /api/buy devolve 503 e o app avisa para tentar de novo —
+ *   não existe mais Pix manual (chave do Nubank) na compra.
  *   O token nunca aparece em resposta nem em log.
  */
 'use strict';
@@ -34,7 +35,7 @@ const crypto = require('crypto');
 const { URL } = require('url');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.8.4';
+const VERSION = '1.8.5';
 /* v1.8.2 — conta do dono (painel escondido com PIN, chave Pix no servidor).
    O dono é identificado pelo e-mail; troque por OWNER_EMAIL no ambiente
    se a conta do dono mudar. O e-mail do dono NÃO é segredo (é o login
@@ -44,7 +45,6 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
-const PIX_KEY = process.env.PIX_KEY || '';
 const GEMINI_KEY = process.env.GEMINI_API_KEY || '';
 const POLLO_KEY = process.env.POLLO_API_KEY || '';
 const A2E_KEY = process.env.A2E_API_KEY || '';
@@ -56,12 +56,12 @@ const A2E_KEY = process.env.A2E_API_KEY || '';
    não é configurado. */
 const TAVILY_KEY = process.env.TAVILY_API_KEY || '';
 const TAVILY_BASE_URL = (process.env.TAVILY_BASE_URL || 'https://api.tavily.com').replace(/\/+$/, '');
-/* v1.8.4 — Mercado Pago (Pix automático): o access token de PRODUÇÃO
-   (começa com APP_USR-) fica SÓ no Environment da Render
-   (MP_ACCESS_TOKEN); nunca aparece em log nem em resposta. Sem ele, a
-   compra continua no Pix manual de antes. MP_BASE_URL só existe para
-   teste local (o teste usa um servidor falso no lugar da
-   api.mercadopago.com); na Render não é configurado. */
+/* v1.8.5 — Mercado Pago (Pix automático, SÓ ele): o access token de
+   PRODUÇÃO (começa com APP_USR-) fica SÓ no Environment da Render
+   (MP_ACCESS_TOKEN); nunca aparece em log nem em resposta. Sem ele,
+   /api/buy devolve 503 e o app avisa para tentar de novo. MP_BASE_URL
+   só existe para teste local (o teste usa um servidor falso no lugar
+   da api.mercadopago.com); na Render não é configurado. */
 const MP_TOKEN = process.env.MP_ACCESS_TOKEN || '';
 const MP_BASE_URL = (process.env.MP_BASE_URL || 'https://api.mercadopago.com').replace(/\/+$/, '');
 
@@ -1079,8 +1079,8 @@ async function webSearch(q, context) {
      "approved" e o valor bater com o preço do pedido. Responde 200
      sempre (o MP retenta se não responder).
    O token só vai no header Authorization — nunca em URL, corpo,
-   resposta ou log. Sem token, nada do MP é chamado e a compra segue
-   no Pix manual de antes. */
+   resposta ou log. Sem token, nada do MP é chamado e /api/buy devolve
+   503 (o app avisa para tentar de novo). */
 function mpPublicBase(req) {
   return publicBase(req);
 }
@@ -1105,12 +1105,25 @@ async function mpCreatePix(order, email, req) {
         notification_url: mpPublicBase(req) + '/api/mp/webhook'
       })
     });
-    if (!r.ok) return null;
-    const j = await r.json().catch(function () { return null; });
+    /* v1.8.5: lê o corpo como texto primeiro — se o MP recusar, o
+       status e o corpo (curto) vão para o log da Render, para descobrir
+       por que falhou (ex.: token inválido/expirado/de teste, dados
+       rejeitados). O token NUNCA vai para o log. */
+    const bodyText = await r.text().catch(function () { return ''; });
+    if (!r.ok) {
+      console.log('[MP] criar Pix falhou: status=' + r.status + ' corpo=' + String(bodyText || '').slice(0, 300));
+      return null;
+    }
+    let j = null;
+    try { j = JSON.parse(bodyText); } catch (e) { j = null; }
     const td = j && j.point_of_interaction && j.point_of_interaction.transaction_data;
-    if (!td || !td.qr_code) return null;
+    if (!td || !td.qr_code) {
+      console.log('[MP] criar Pix sem QR: status=' + r.status + ' corpo=' + String(bodyText || '').slice(0, 300));
+      return null;
+    }
     return { qrCode: td.qr_code, qrCodeBase64: td.qr_code_base64 || '' };
   } catch (e) {
+    console.log('[MP] criar Pix erro: ' + (e && e.name ? e.name : 'erro') + ' ' + (e && e.message ? String(e.message).slice(0, 200) : ''));
     return null;
   } finally { clearTimeout(t); }
 }
@@ -1416,22 +1429,20 @@ const server = http.createServer(async function (req, res) {
       if (!PACKS[credits]) return err(res, 400, 'Pacote inválido. Escolha 50, 100, 300 ou 1.000 créditos.');
       const order = { id: newId(), userId: user.id, credits: credits, price: PACKS[credits], status: 'pending', createdAt: Date.now() };
       await S.insertOrder(order);
-      /* v1.8.4 — Pix automático via Mercado Pago: se o token existe,
-         cria o Pix no MP e devolve o QR e o copia e cola do MP; o
-         webhook confirma e os créditos caem sozinhos. Se o MP falhar
-         ou não estiver configurado, cai para o manual de antes — a
-         compra nunca quebra por causa do MP. */
+      /* v1.8.5 — compra SÓ pelo Mercado Pago: se o token existe, cria
+         o Pix no MP e devolve o QR e o copia e cola do MP; o webhook
+         confirma e os créditos caem sozinhos. Se o MP falhar ou não
+         estiver configurado, devolve 503 e o app avisa para tentar de
+         novo em alguns minutos. NÃO existe mais Pix manual (chave do
+         Nubank) na compra — o QR manual fazia o dinheiro cair no
+         Nubank e os créditos não caíam sozinhos. */
       if (MP_TOKEN) {
         const mp = await mpCreatePix(order, user.email, req);
         if (mp) {
           return send(res, 201, { orderId: order.id, credits: credits, price: order.price, status: 'pending', mpQrCode: mp.qrCode, mpQrCodeBase64: mp.qrCodeBase64, note: 'Pague o Pix: os créditos caem sozinhos na sua conta quando o pagamento for confirmado.' });
         }
       }
-      /* v1.8.2: a chave Pix vem do servidor (a que o dono cadastrou no
-         painel escondido); PIX_KEY do ambiente continua como reserva;
-         sem nenhuma das duas, o app usa a chave local do aparelho. */
-      const serverPixKey = (await S.getSetting('pixKey')) || PIX_KEY;
-      return send(res, 201, { orderId: order.id, credits: credits, price: order.price, pixKey: serverPixKey, status: 'pending', note: 'Pague por Pix e avise: o dono confirma o pedido e os créditos entram na sua conta.' });
+      return err(res, 503, 'Pagamento por Pix indisponível no momento. Tente de novo em alguns minutos.');
     }
     if (pathname === '/api/my-orders' && req.method === 'GET') {
       const myOrders = await S.listOrdersByUser(user.id);
