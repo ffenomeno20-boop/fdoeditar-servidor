@@ -19,12 +19,12 @@
  * - Admin (confirmar pagamento Pix): defina ADMIN_TOKEN no ambiente e
  *   chame POST /api/admin/confirm-order com o cabeçalho x-admin-token.
  *   Sem ADMIN_TOKEN, a confirmação fica desligada (503).
- * - v1.8.3 — Supabase: usuários, sessões, pedidos e configurações vivem
- *   nas tabelas users, sessions, orders e settings do projeto FDOeditar
- *   (ver supabase-tabelas.sql). O servidor lê SUPABASE_URL e
- *   SUPABASE_SERVICE_ROLE_KEY do ambiente; sem as duas, usa o db.json
- *   de antes (fallback). A chave service_role nunca aparece em resposta
- *   nem em log.
+ * - v1.8.4 — Mercado Pago (Pix automático): com MP_ACCESS_TOKEN no
+ *   ambiente, /api/buy cria o Pix no Mercado Pago e devolve o QR Code
+ *   e o copia e cola do MP; o webhook /api/mp/webhook confirma o
+ *   pagamento e libera os créditos sozinhos. Sem o token, ou se o MP
+ *   falhar, a compra continua no Pix manual de antes (chave do dono).
+ *   O token nunca aparece em resposta nem em log.
  */
 'use strict';
 const http = require('http');
@@ -34,7 +34,7 @@ const crypto = require('crypto');
 const { URL } = require('url');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.8.3';
+const VERSION = '1.8.4';
 /* v1.8.2 — conta do dono (painel escondido com PIN, chave Pix no servidor).
    O dono é identificado pelo e-mail; troque por OWNER_EMAIL no ambiente
    se a conta do dono mudar. O e-mail do dono NÃO é segredo (é o login
@@ -56,6 +56,14 @@ const A2E_KEY = process.env.A2E_API_KEY || '';
    não é configurado. */
 const TAVILY_KEY = process.env.TAVILY_API_KEY || '';
 const TAVILY_BASE_URL = (process.env.TAVILY_BASE_URL || 'https://api.tavily.com').replace(/\/+$/, '');
+/* v1.8.4 — Mercado Pago (Pix automático): o access token de PRODUÇÃO
+   (começa com APP_USR-) fica SÓ no Environment da Render
+   (MP_ACCESS_TOKEN); nunca aparece em log nem em resposta. Sem ele, a
+   compra continua no Pix manual de antes. MP_BASE_URL só existe para
+   teste local (o teste usa um servidor falso no lugar da
+   api.mercadopago.com); na Render não é configurado. */
+const MP_TOKEN = process.env.MP_ACCESS_TOKEN || '';
+const MP_BASE_URL = (process.env.MP_BASE_URL || 'https://api.mercadopago.com').replace(/\/+$/, '');
 
 const MAX_BODY = 20 * 1024 * 1024; // 20 MB
 const MAX_UPLOAD = 15 * 1024 * 1024; // 15 MB
@@ -1055,6 +1063,94 @@ async function webSearch(q, context) {
 }
 
 /* ---------------- rotas ---------------- */
+/* ---------------- Mercado Pago — Pix automático (v1.8.4) ----------------
+   Doc oficial (developer.mercadopago.com, conferido em 2026-12-09):
+   - Criar Pix: POST /v1/payments, header Authorization: Bearer <token>
+     e X-Idempotency-Key obrigatório, corpo { transaction_amount,
+     description, payment_method_id: "pix", payer: { email },
+     external_reference, notification_url }. A resposta traz
+     point_of_interaction.transaction_data.qr_code (copia e cola) e
+     qr_code_base64 (imagem do QR), com status "pending".
+   - Webhook: o MP chama a notification_url com POST { id, live_mode,
+     type: "payment", action: "payment.created"|"payment.updated",
+     data: { id: "<paymentId>" } } (variação antiga: topic/id na
+     query). O corpo NUNCA é confiável sozinho: o servidor faz GET
+     /v1/payments/{id} com o token e só confirma se status for
+     "approved" e o valor bater com o preço do pedido. Responde 200
+     sempre (o MP retenta se não responder).
+   O token só vai no header Authorization — nunca em URL, corpo,
+   resposta ou log. Sem token, nada do MP é chamado e a compra segue
+   no Pix manual de antes. */
+function mpPublicBase(req) {
+  return publicBase(req);
+}
+async function mpCreatePix(order, email, req) {
+  const c = new AbortController();
+  const t = setTimeout(function () { c.abort(); }, 15000);
+  try {
+    const r = await fetch(MP_BASE_URL + '/v1/payments', {
+      method: 'POST',
+      signal: c.signal,
+      headers: {
+        'Authorization': 'Bearer ' + MP_TOKEN,
+        'Content-Type': 'application/json',
+        'X-Idempotency-Key': order.id
+      },
+      body: JSON.stringify({
+        transaction_amount: order.price,
+        description: 'FDOeditar - ' + order.credits + ' créditos',
+        payment_method_id: 'pix',
+        payer: { email: email },
+        external_reference: order.id,
+        notification_url: mpPublicBase(req) + '/api/mp/webhook'
+      })
+    });
+    if (!r.ok) return null;
+    const j = await r.json().catch(function () { return null; });
+    const td = j && j.point_of_interaction && j.point_of_interaction.transaction_data;
+    if (!td || !td.qr_code) return null;
+    return { qrCode: td.qr_code, qrCodeBase64: td.qr_code_base64 || '' };
+  } catch (e) {
+    return null;
+  } finally { clearTimeout(t); }
+}
+async function mpGetPayment(paymentId) {
+  const c = new AbortController();
+  const t = setTimeout(function () { c.abort(); }, 10000);
+  try {
+    const r = await fetch(MP_BASE_URL + '/v1/payments/' + encodeURIComponent(String(paymentId)), {
+      method: 'GET',
+      signal: c.signal,
+      headers: { 'Authorization': 'Bearer ' + MP_TOKEN }
+    });
+    if (!r.ok) return null;
+    return await r.json().catch(function () { return null; });
+  } catch (e) {
+    return null;
+  } finally { clearTimeout(t); }
+}
+/* Confirma um pedido pago no MP: só se o pedido existir, estiver
+   pendente e o valor pago for igual ao preço do pedido. Devolve true
+   quando confirmou (ou já estava confirmado). */
+async function mpConfirmOrder(payment) {
+  const ref = payment && payment.external_reference;
+  if (!ref) return false;
+  const order = await S.getOrderById(String(ref));
+  if (!order) return false;
+  if (order.status === 'confirmed') return true;
+  if (order.status !== 'pending') return false;
+  const paid = Number(payment.transaction_amount);
+  if (!isFinite(paid) || Math.abs(paid - Number(order.price)) >= 0.01) return false;
+  const buyer = await findUserById(order.userId);
+  if (!buyer) return false;
+  order.status = 'confirmed';
+  order.confirmedAt = Date.now();
+  buyer.credits += order.credits;
+  await S.updateOrder(order);
+  await S.updateUser(buyer);
+  return true;
+}
+
 const server = http.createServer(async function (req, res) {
   const t0 = Date.now();
   const origEnd = res.end.bind(res);
@@ -1076,8 +1172,34 @@ const server = http.createServer(async function (req, res) {
       return send(res, 200, {
         ok: true, version: VERSION,
         gemini: GEMINI_KEY.length > 0, pollo: POLLO_KEY.length > 0, a2e: A2E_KEY.length > 0,
-        tavily: TAVILY_KEY.length > 0, supabase: SUPABASE_ON
+        tavily: TAVILY_KEY.length > 0, supabase: SUPABASE_ON, mp: MP_TOKEN.length > 0
       });
+    }
+
+    /* --- webhook do Mercado Pago (público; o MP chama sem login) ---
+       v1.8.4: recebe a notificação, busca o pagamento de verdade com o
+       token e só confirma se estiver aprovado e o valor bater. Qualquer
+       erro, pedido desconhecido ou valor divergente responde 200 sem
+       confirmar — e sem vazar nada. Sem token, ignora tudo. */
+    if (req.method === 'POST' && pathname === '/api/mp/webhook') {
+      try {
+        const b = await readJson(req).catch(function () { return {}; });
+        let paymentId = null;
+        if (b && b.data && (b.data.id || b.data.ID)) paymentId = String(b.data.id || b.data.ID);
+        else if (b && (b.type === 'payment' || (b.action && String(b.action).indexOf('payment.') === 0)) && b.id) paymentId = String(b.id);
+        if (!paymentId) {
+          const qTopic = u.searchParams.get('topic') || u.searchParams.get('type');
+          const qId = u.searchParams.get('id') || u.searchParams.get('data.id');
+          if (qTopic === 'payment' && qId) paymentId = String(qId);
+        }
+        if (paymentId && MP_TOKEN) {
+          const payment = await mpGetPayment(paymentId);
+          if (payment && payment.status === 'approved') {
+            await mpConfirmOrder(payment);
+          }
+        }
+      } catch (e) { /* webhook nunca quebra: responde 200 mesmo assim */ }
+      return send(res, 200, { ok: true });
     }
 
     /* --- arquivos de upload (públicos por nome aleatório, 1 hora) --- */
@@ -1102,7 +1224,8 @@ const server = http.createServer(async function (req, res) {
       if (password.length < 6) return err(res, 400, 'A senha precisa de pelo menos 6 caracteres.');
       if (await findUserByEmail(email)) return err(res, 409, 'Este e-mail já tem conta. Use Entrar.');
       const salt = crypto.randomBytes(16).toString('hex');
-      const user = { id: newId(), name: name, email: email, salt: salt, passHash: hashPassword(password, salt), credits: 30, createdAt: Date.now() };
+      /* v1.8.4: conta nova ganha 20 créditos grátis (antes eram 30). */
+      const user = { id: newId(), name: name, email: email, salt: salt, passHash: hashPassword(password, salt), credits: 20, createdAt: Date.now() };
       /* v1.8.2: código de recuperação — o app mostra UMA VEZ para anotar. */
       const recoveryCode = setRecoveryCode(user);
       await S.insertUser(user);
@@ -1293,6 +1416,17 @@ const server = http.createServer(async function (req, res) {
       if (!PACKS[credits]) return err(res, 400, 'Pacote inválido. Escolha 50, 100, 300 ou 1.000 créditos.');
       const order = { id: newId(), userId: user.id, credits: credits, price: PACKS[credits], status: 'pending', createdAt: Date.now() };
       await S.insertOrder(order);
+      /* v1.8.4 — Pix automático via Mercado Pago: se o token existe,
+         cria o Pix no MP e devolve o QR e o copia e cola do MP; o
+         webhook confirma e os créditos caem sozinhos. Se o MP falhar
+         ou não estiver configurado, cai para o manual de antes — a
+         compra nunca quebra por causa do MP. */
+      if (MP_TOKEN) {
+        const mp = await mpCreatePix(order, user.email, req);
+        if (mp) {
+          return send(res, 201, { orderId: order.id, credits: credits, price: order.price, status: 'pending', mpQrCode: mp.qrCode, mpQrCodeBase64: mp.qrCodeBase64, note: 'Pague o Pix: os créditos caem sozinhos na sua conta quando o pagamento for confirmado.' });
+        }
+      }
       /* v1.8.2: a chave Pix vem do servidor (a que o dono cadastrou no
          painel escondido); PIX_KEY do ambiente continua como reserva;
          sem nenhuma das duas, o app usa a chave local do aparelho. */
@@ -1302,6 +1436,15 @@ const server = http.createServer(async function (req, res) {
     if (pathname === '/api/my-orders' && req.method === 'GET') {
       const myOrders = await S.listOrdersByUser(user.id);
       return send(res, 200, { orders: myOrders.map(function (o) { return { id: o.id, credits: o.credits, price: o.price, status: o.status, createdAt: o.createdAt }; }) });
+    }
+    /* v1.8.4 — estado de um pedido (o app sonda enquanto aguarda o Pix
+       do Mercado Pago). Só o dono do pedido; pedido de outro usuário
+       ou inexistente devolve 404, sem revelar nada. */
+    if (pathname.indexOf('/api/orders/') === 0 && req.method === 'GET') {
+      const orderId = pathname.slice('/api/orders/'.length);
+      const order = await S.getOrderById(orderId);
+      if (!order || order.userId !== user.id) return err(res, 404, 'Pedido não encontrado.');
+      return send(res, 200, { orderId: order.id, credits: order.credits, price: order.price, status: order.status, confirmed_at: order.confirmedAt || null });
     }
 
     /* --- admin do dono (confirmar Pix) --- */
@@ -1393,6 +1536,7 @@ server.listen(PORT, function () {
     + ' | Pollo: ' + (POLLO_KEY ? 'OK' : 'AUSENTE')
     + ' | A2E: ' + (A2E_KEY ? 'OK' : 'AUSENTE')
     + ' | Tavily: ' + (TAVILY_KEY ? 'OK' : 'AUSENTE')
+    + ' | MP: ' + (MP_TOKEN ? 'OK' : 'AUSENTE')
     + ' | Admin: ' + (ADMIN_TOKEN ? 'OK' : 'DESLIGADO')
     + ' | Supabase: ' + (SUPABASE_ON ? 'OK' : 'AUSENTE'));
 });
