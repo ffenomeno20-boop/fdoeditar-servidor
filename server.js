@@ -13,6 +13,7 @@
  *   guardado aqui. Cada uso de IA desconta do saldo ANTES de chamar a IA;
  *   se a IA falhar, o valor é devolvido. Sem saldo, o servidor responde
  *   402 "Créditos insuficientes" e nada é chamado.
+ * - v1.9.9 — robots.txt liberando o Google (Allow: /): o Search Console recusou a indexação porque o /robots.txt padrão da Render bloqueia tudo; servir o próprio robots.txt passa por cima dele. Nenhuma outra mudança de comportamento.
  * - v1.9.8 — download salva vídeo como vídeo (Movies) e áudio como áudio (Music), tela cheia na galeria e no resultado, e Histórico abaixo da ferramenta com auto-save e expira em 3 dias. Nenhuma outra mudança de comportamento.
  * - v1.9.7 — só duas correções no app: findResultUrl prefere
  *   result_video_url/result_image_url (o vídeo gerado do Motion
@@ -40,8 +41,8 @@
  *   não existe mais Pix manual (chave do Nubank) na compra.
  *   O token nunca aparece em resposta nem em log.
  */
-/* v1.9.8-web — SITE DO FDOEDITAR (mesmo servidor, mesma origem).
-   Gerado por build-web-server-198.js a partir de server-v1.9.8.js + www/.
+/* v1.9.9-web — SITE DO FDOEDITAR (mesmo servidor, mesma origem).
+   Gerado por build-web-server-199.js a partir de server-v1.9.9.js + www/.
    O site (interface do app) fica embutido em WEB_ASSETS (base64) para
    subir UM arquivo só no GitHub. O APK é servido do disco, do arquivo
    FDOeditar-v1.9.6.apk ao lado deste server.js no repositório.
@@ -63,7 +64,7 @@ const crypto = require('crypto');
 const { URL } = require('url');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.9.8';
+const VERSION = '1.9.9';
 /* v1.8.2 — conta do dono (painel escondido com PIN, chave Pix no servidor).
    O dono é identificado pelo e-mail; troque por OWNER_EMAIL no ambiente
    se a conta do dono mudar. O e-mail do dono NÃO é segredo (é o login
@@ -1446,7 +1447,7 @@ async function handleRegister(req, res) {
     return send(res, 201, { token: token, recoveryCode: recoveryCode, user: { id: user.id, name: user.name, email: user.email, credits: user.credits, isOwner: isOwner(user) } });
 }
 
-/* ================= v1.9.8-web — SITE DO FDOEDITAR =================
+/* ================= v1.9.9-web — SITE DO FDOEDITAR =================
    A interface web fica embutida aqui (WEB_ASSETS, em base64) para o
    dono subir UM arquivo só no GitHub. O APK é servido do disco
    (arquivo FDOeditar-v1.9.6.apk ao lado deste server.js no repo).
@@ -1457,7 +1458,7 @@ const APK_NAME = 'FDOeditar-v1.9.6.apk';
 function apkAvailable() {
   try { return fs.existsSync(APK_FILE) && fs.statSync(APK_FILE).size > 100000; } catch (e) { return false; }
 }
-/* Verificação do Google Search Console (v1.9.8-web): o Google pediu
+/* Verificação do Google Search Console (v1.9.9-web): o Google pediu
    este arquivo HTML na raiz do site para provar que o site é do dono.
    O conteúdo é uma linha só e fica embutido aqui (não precisa subir
    arquivo separado no GitHub). Não remover: o Google confere de novo
@@ -1865,13 +1866,18 @@ const server = http.createServer(async function (req, res) {
         cost ? { user: user, cost: cost } : null);
     }
 
-    /* --- v1.9.8-web: site do FDOeditar (mesma origem, sem CORS) --- */
+    /* --- v1.9.9-web: site do FDOeditar (mesma origem, sem CORS) --- */
     if (req.method === 'GET') {
       if (pathname === '/' || pathname === '/index.html') return sendWebAsset(res, '/');
       if (pathname === '/favicon.ico') return sendWebAsset(res, '/img/logo.png');
       if (pathname === '/google474c138f88dd5cf1.html') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(GSC_VERIFICATION), 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' });
         return res.end(GSC_VERIFICATION);
+      }
+      if (pathname === '/robots.txt') {
+        var ROBOTS_TXT = 'User-agent: *\nAllow: /\n';
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(ROBOTS_TXT), 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' });
+        return res.end(ROBOTS_TXT);
       }
       if (WEB_ASSETS[pathname]) return sendWebAsset(res, pathname);
       if (pathname === '/download/' + APK_NAME) {
