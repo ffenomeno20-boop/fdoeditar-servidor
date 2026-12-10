@@ -13,6 +13,10 @@
  *   guardado aqui. Cada uso de IA desconta do saldo ANTES de chamar a IA;
  *   se a IA falhar, o valor é devolvido. Sem saldo, o servidor responde
  *   402 "Créditos insuficientes" e nada é chamado.
+ * - v1.9.11 — APK v1.9.8 com as correções do painel "Editar em camadas" (alças blindadas, borracha suave, desfazer 20, Deformar, Perspectiva). Só VERSION e APK_NAME mudaram; o site embutido continua igual ao v1.9.9.
+ * - v1.9.10 — APK v1.9.7 com o painel "Editar em camadas" (manual, sem IA,
+ *   sem crédito): cartão "Criar manualmente" na tela Criar. Só VERSION e
+ *   APK_NAME mudaram; o site embutido continua igual ao v1.9.9.
  * - v1.9.9 — robots.txt liberando o Google (Allow: /): o Search Console recusou a indexação porque o /robots.txt padrão da Render bloqueia tudo; servir o próprio robots.txt passa por cima dele. Nenhuma outra mudança de comportamento.
  * - v1.9.8 — download salva vídeo como vídeo (Movies) e áudio como áudio (Music), tela cheia na galeria e no resultado, e Histórico abaixo da ferramenta com auto-save e expira em 3 dias. Nenhuma outra mudança de comportamento.
  * - v1.9.7 — só duas correções no app: findResultUrl prefere
@@ -41,13 +45,15 @@
  *   não existe mais Pix manual (chave do Nubank) na compra.
  *   O token nunca aparece em resposta nem em log.
  */
-/* v1.9.9-web — SITE DO FDOEDITAR (mesmo servidor, mesma origem).
-   Gerado por build-web-server-199.js a partir de server-v1.9.9.js + www/.
+/* v1.9.11-web — SITE DO FDOEDITAR (mesmo servidor, mesma origem).
+   Feito a partir do server-v1.9.10-web.js: só VERSION (1.9.10 -> 1.9.11) e
+   APK_NAME (FDOeditar-v1.9.7.apk -> FDOeditar-v1.9.8.apk). O site embutido
+   (WEB_ASSETS) continua igual ao v1.9.9.
    O site (interface do app) fica embutido em WEB_ASSETS (base64) para
    subir UM arquivo só no GitHub. O APK é servido do disco, do arquivo
-   FDOeditar-v1.9.6.apk ao lado deste server.js no repositório.
+   FDOeditar-v1.9.8.apk ao lado deste server.js no repositório.
    Novidades: GET / e /index.html (site), /css, /js, /img (arquivos do
-   site), /favicon.ico (logo), /download/FDOeditar-v1.9.6.apk (baixa o
+   site), /favicon.ico (logo), /download/FDOeditar-v1.9.8.apk (baixa o
    APK), /google474c138f88dd5cf1.html (verificação do Google Search
    Console) e /health com web:true e apk:true/false. Todo o resto continua
    igual à v1.9.5: preços, créditos, Pix SÓ Mercado Pago, chat Gemini,
@@ -64,7 +70,7 @@ const crypto = require('crypto');
 const { URL } = require('url');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.9.9';
+const VERSION = '1.9.11';
 /* v1.8.2 — conta do dono (painel escondido com PIN, chave Pix no servidor).
    O dono é identificado pelo e-mail; troque por OWNER_EMAIL no ambiente
    se a conta do dono mudar. O e-mail do dono NÃO é segredo (é o login
@@ -1447,18 +1453,18 @@ async function handleRegister(req, res) {
     return send(res, 201, { token: token, recoveryCode: recoveryCode, user: { id: user.id, name: user.name, email: user.email, credits: user.credits, isOwner: isOwner(user) } });
 }
 
-/* ================= v1.9.9-web — SITE DO FDOEDITAR =================
+/* ================= v1.9.11-web — SITE DO FDOEDITAR =================
    A interface web fica embutida aqui (WEB_ASSETS, em base64) para o
    dono subir UM arquivo só no GitHub. O APK é servido do disco
-   (arquivo FDOeditar-v1.9.6.apk ao lado deste server.js no repo).
+   (arquivo FDOeditar-v1.9.8.apk ao lado deste server.js no repo).
    Nenhuma chave aparece aqui: as chaves continuam só nas variáveis
    de ambiente da Render. */
-const APK_FILE = path.join(__dirname, 'FDOeditar-v1.9.6.apk');
-const APK_NAME = 'FDOeditar-v1.9.6.apk';
+const APK_FILE = path.join(__dirname, 'FDOeditar-v1.9.8.apk');
+const APK_NAME = 'FDOeditar-v1.9.8.apk';
 function apkAvailable() {
   try { return fs.existsSync(APK_FILE) && fs.statSync(APK_FILE).size > 100000; } catch (e) { return false; }
 }
-/* Verificação do Google Search Console (v1.9.9-web): o Google pediu
+/* Verificação do Google Search Console (v1.9.11-web): o Google pediu
    este arquivo HTML na raiz do site para provar que o site é do dono.
    O conteúdo é uma linha só e fica embutido aqui (não precisa subir
    arquivo separado no GitHub). Não remover: o Google confere de novo
@@ -1866,7 +1872,7 @@ const server = http.createServer(async function (req, res) {
         cost ? { user: user, cost: cost } : null);
     }
 
-    /* --- v1.9.9-web: site do FDOeditar (mesma origem, sem CORS) --- */
+    /* --- v1.9.11-web: site do FDOeditar (mesma origem, sem CORS) --- */
     if (req.method === 'GET') {
       if (pathname === '/' || pathname === '/index.html') return sendWebAsset(res, '/');
       if (pathname === '/favicon.ico') return sendWebAsset(res, '/img/logo.png');
