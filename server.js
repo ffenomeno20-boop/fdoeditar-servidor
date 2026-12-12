@@ -13,6 +13,15 @@
  *   guardado aqui. Cada uso de IA desconta do saldo ANTES de chamar a IA;
  *   se a IA falhar, o valor é devolvido. Sem saldo, o servidor responde
  *   402 "Créditos insuficientes" e nada é chamado.
+ * - v1.9.13 — SÓ SERVIDOR (sem APK novo): correção urgente do reembolso
+ *   da A2E. Antes, a tarefa cobrada ficava só na memória do servidor
+ *   (A2E_PENDING) e só era devolvida se o app continuasse acompanhando
+ *   o detail; se o app fechasse, o tempo acabasse (3 min) ou o servidor
+ *   reiniciasse/dormisse, o crédito sumia sem o usuário receber nada.
+ *   Agora a tarefa pendente é salva no Supabase/db.json (settings
+ *   'a2e_pending_v1') e o próprio servidor confere o detail a cada
+ *   60 s: falha -> devolve 1 vez; concluída -> só tira da lista;
+ *   parada há mais de 6 h -> devolve 1 vez e tira da lista.
  * - v1.9.12 — APK v1.9.9 com o tutorial contextual (boas-vindas +
  *   dicas por lugar/botão, 1 vez por sessão em cada lugar, com a
  *   opção "Não mostrar mais essas dicas" pra desligar pra sempre) e o
@@ -50,11 +59,11 @@
  *   não existe mais Pix manual (chave do Nubank) na compra.
  *   O token nunca aparece em resposta nem em log.
  */
-/* v1.9.12-web — SITE DO FDOEDITAR (mesmo servidor, mesma origem).
-   Feito a partir do server-v1.9.11-web.js: VERSION 1.9.12, APK_NAME
-   FDOeditar-v1.9.9.apk e WEB_ASSETS regenerado do www do APK v1.9.9
-   (tutorial contextual também no site; o site embutido estava igual
-   ao v1.9.9-web). Rotas e comportamento do servidor iguais.
+/* v1.9.13-web — SÓ SERVIDOR (sem APK novo).
+   Feito a partir do server-v1.9.12-web.js: só VERSION (1.9.12 -> 1.9.13)
+   e a correção do reembolso da A2E (v1.9.13, ver o topo do arquivo).
+   APK_NAME continua FDOeditar-v1.9.9.apk, WEB_ASSETS, preços, pacotes,
+   rotas, Mercado Pago, Supabase, Tavily, Gemini e endpoints A2E iguais.
 /* v1.9.11-web — SITE DO FDOEDITAR (mesmo servidor, mesma origem).
    Feito a partir do server-v1.9.10-web.js: só VERSION (1.9.10 -> 1.9.11) e
    APK_NAME (FDOeditar-v1.9.7.apk -> FDOeditar-v1.9.8.apk). O site embutido
@@ -80,7 +89,7 @@ const crypto = require('crypto');
 const { URL } = require('url');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.9.12';
+const VERSION = '1.9.13';
 /* v1.8.2 — conta do dono (painel escondido com PIN, chave Pix no servidor).
    O dono é identificado pelo e-mail; troque por OWNER_EMAIL no ambiente
    se a conta do dono mudar. O e-mail do dono NÃO é segredo (é o login
@@ -93,6 +102,11 @@ const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
 const GEMINI_KEY = process.env.GEMINI_API_KEY || '';
 const POLLO_KEY = process.env.POLLO_API_KEY || '';
 const A2E_KEY = process.env.A2E_API_KEY || '';
+/* v1.9.13 — base da API da A2E. Na Render não é configurada e vale o
+   endereço oficial. A2E_BASE_URL só existe para teste local (o teste
+   usa um servidor falso no lugar da api.a2e.ai); nunca coloque outro
+   valor em produção. */
+const A2E_BASE_URL = (process.env.A2E_BASE_URL || 'https://api.a2e.ai').replace(/\/+$/, '');
 /* v1.7.8 — Tavily (API de pesquisa feita para IA): a chave fica SÓ no
    Environment da Render (TAVILY_API_KEY); nunca aparece em log nem em
    resposta. Sem a chave, o servidor nem tenta o Tavily e a pesquisa
@@ -545,11 +559,108 @@ const MIME_EXT = {
   'video/mp4': 'mp4', 'video/quicktime': 'mov', 'video/webm': 'webm',
   'audio/mpeg': 'mp3', 'audio/wav': 'wav', 'audio/mp4': 'm4a'
 };
-/* v1.9.2 (b) — tarefas da A2E criadas e aguardando resultado (taskId ->
-   quem pagou e quanto). O mapa vive só na memória; a declaração fica aqui
-   em cima porque a faxina periódica (sweepUploads) já o usa no carregamento. */
+/* v1.9.13 — tarefas da A2E criadas e aguardando resultado (taskId ->
+   quem pagou e quanto). O mapa é só um cache: cada tarefa também é
+   salva em settings ('a2e_pending_v1', JSON) pelo store S — Supabase
+   quando configurado, db.json no fallback — então sobrevive a
+   reinício/dormida da Render. O próprio servidor confere o detail
+   (a2ePollPendingOnce, a cada 60 s) e devolve o crédito quando a
+   tarefa falha, sem depender do app acompanhar. */
 const A2E_PENDING = new Map();
+const A2E_PENDING_KEY = 'a2e_pending_v1';
 const A2E_PENDING_TTL_MS = 6 * 60 * 60 * 1000; // 6 horas
+const A2E_REFUND_POLL_MS = Number(process.env.A2E_REFUND_POLL_MS || 60 * 1000) || 60 * 1000;
+let a2ePendingLoaded = false;
+let a2ePendingSaveChain = Promise.resolve();
+function a2ePendingList() { return Array.from(A2E_PENDING.values()); }
+function a2eSavePending() {
+  // Salva em série (nunca duas escritas ao mesmo tempo, para uma não
+  // apagar a outra): a lista inteira vai para settings a cada mudança.
+  a2ePendingSaveChain = a2ePendingSaveChain.then(async function () {
+    try { await S.setSetting(A2E_PENDING_KEY, JSON.stringify(a2ePendingList())); } catch (e) { /* fica só na memória desta vez; o poller tenta de novo */ }
+  }).catch(function () { /* nunca quebra a geração */ });
+  return a2ePendingSaveChain;
+}
+async function a2eLoadPending() {
+  try {
+    var raw = await S.getSetting(A2E_PENDING_KEY);
+    var arr = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(arr)) arr.forEach(function (r) {
+      if (r && r.tid && r.userId && Number(r.cost) > 0 && r.detailUrl && Number(r.at) > 0) {
+        A2E_PENDING.set(String(r.tid), { tid: String(r.tid), userId: String(r.userId), cost: Number(r.cost), detailUrl: String(r.detailUrl), at: Number(r.at) });
+      }
+    });
+  } catch (e) { /* lista vazia: nada pendente para recuperar */ }
+  a2ePendingLoaded = true;
+}
+async function a2ePendingAdd(rec) {
+  A2E_PENDING.set(rec.tid, rec);
+  try { await a2eSavePending(); } catch (e) { /* memória já tem; o poller salva de novo na próxima volta */ }
+}
+/* Tira a tarefa da lista ANTES de devolver (nunca devolve 2 vezes) e
+   devolve o custo 1 vez, se shouldRefund. Devolve true quando a tarefa
+   existia, false quando já tinha sido resolvida por outro caminho. */
+async function a2eSettlePending(tid, shouldRefund, reason) {
+  var rec = A2E_PENDING.get(tid);
+  if (!rec) return false;
+  A2E_PENDING.delete(tid);
+  try { await a2eSavePending(); } catch (e) { /* a lista em memória já saiu */ }
+  if (shouldRefund) {
+    try {
+      var u = await findUserById(rec.userId);
+      if (u) { u.credits = (u.credits || 0) + rec.cost; await S.updateUser(u); }
+      console.log('[A2E] reembolso ' + rec.cost + ' creditos, tarefa ' + tid + ' (' + reason + ')');
+    } catch (e) { console.log('[A2E] FALHOU reembolso ' + rec.cost + ' creditos, tarefa ' + tid + ' (' + reason + '): ' + (e && e.message ? e.message : e)); }
+  } else {
+    console.log('[A2E] tarefa concluida, sem reembolso, tarefa ' + tid + ' (' + reason + ')');
+  }
+  return true;
+}
+function a2eDetailUrl(upstreamUrl, tid) {
+  try {
+    var u = new URL(upstreamUrl);
+    var p = u.pathname.replace(/\/(start|add|generate|training)$/i, '');
+    return u.origin + p + '/' + encodeURIComponent(tid);
+  } catch (e) { return null; }
+}
+function a2eStatusOf(j) {
+  if (!j || typeof j !== 'object') return '';
+  var d = j.data;
+  if (Array.isArray(d)) d = d[0];
+  if (!d || typeof d !== 'object') return '';
+  return String(d.current_status || d.status || '').toLowerCase();
+}
+const A2E_FAILED = ['failed', 'failure', 'error', 'blocked', 'cancelled', 'canceled'];
+const A2E_DONE = ['completed', 'succeeded', 'success', 'done', 'finish', 'finished'];
+async function a2ePollPendingOnce() {
+  if (!A2E_KEY || !a2ePendingLoaded) return;
+  if (a2ePollPendingOnce.running) return;
+  a2ePollPendingOnce.running = true;
+  try {
+    for (var i = 0; i < a2ePendingList().length; i++) {
+      var rec = a2ePendingList()[i];
+      if (!A2E_PENDING.has(rec.tid)) continue; // já resolvida nesta volta
+      if (Date.now() - rec.at > A2E_PENDING_TTL_MS) {
+        // Parada há mais de 6 h: a A2E só guarda o resultado 3 dias e o
+        // app só acompanha 3 min — não deixa o usuário cobrado para
+        // sempre por uma tarefa que nunca terminou.
+        await a2eSettlePending(rec.tid, true, 'vencida 6h sem terminar');
+        continue;
+      }
+      var resp = null;
+      try { resp = await fetch(rec.detailUrl, { method: 'GET', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + A2E_KEY } }); } catch (e) { continue; }
+      if (!resp || !resp.ok) continue; // erro passageiro: tenta na próxima volta, não devolve nem tira
+      var j = null;
+      try { j = await resp.json(); } catch (e) { continue; }
+      var st = a2eStatusOf(j);
+      if (A2E_FAILED.indexOf(st) >= 0) await a2eSettlePending(rec.tid, true, 'falhou no detail (' + st + ')');
+      else if (A2E_DONE.indexOf(st) >= 0) await a2eSettlePending(rec.tid, false, 'concluida (' + st + ')');
+      // ainda processando: fica na lista para a próxima volta.
+    }
+  } finally { a2ePollPendingOnce.running = false; }
+}
+a2eLoadPending().catch(function () { a2ePendingLoaded = true; });
+setInterval(function () { a2ePollPendingOnce().catch(function () { /* poller nunca quebra o servidor */ }); }, A2E_REFUND_POLL_MS).unref();
 function sweepUploads() {
   try {
     const now = Date.now();
@@ -558,12 +669,9 @@ function sweepUploads() {
       try { if (now - fs.statSync(p).mtimeMs > UPLOAD_TTL_MS) fs.unlinkSync(p); } catch (e) { /* ignora */ }
     });
   } catch (e) { /* ignora */ }
-  /* v1.9.2 (b): esquece tarefas da A2E mais velhas que 6 h (o app acompanha
-     por no máximo 3 min; depois disso a tarefa já terminou ou foi abandonada). */
-  try {
-    const now2 = Date.now();
-    A2E_PENDING.forEach(function (rec, tid) { if (now2 - rec.at > A2E_PENDING_TTL_MS) A2E_PENDING.delete(tid); });
-  } catch (e) { /* ignora */ }
+  /* v1.9.13: a faxina NÃO apaga mais tarefas da A2E — tarefa velha
+     (6 h) é devolvida 1 vez pelo poller (a2ePollPendingOnce), nunca
+     só esquecida. */
   /* v1.9.5: esquece registros de IP vencidos (24 h) da memória. Os de
      aparelho são permanentes e ficam. No Supabase a linha velha de IP
      fica guardada (o bloqueio já venceu pela data) e é sobrescrita no
@@ -660,13 +768,10 @@ async function a2eObserveDetail(upstreamUrl, text) {
     && st !== 'completed' && st !== 'succeeded' && st !== 'success' && st !== 'done') return;
   var tid = a2eTaskId(j) || a2eIdFromUrl(upstreamUrl);
   if (!tid) return;
-  var rec = A2E_PENDING.get(tid);
-  if (!rec) return;
-  A2E_PENDING.delete(tid); // sai do mapa antes de devolver: nunca devolve 2 vezes
-  if (st === 'failed' || st === 'error' || st === 'blocked') {
-    var u = await findUserById(rec.userId);
-    if (u) { u.credits = (u.credits || 0) + rec.cost; await S.updateUser(u); }
-  }
+  // v1.9.13: a devolução passa pelo mesmo caminho do poller — tira da
+  // lista persistida ANTES de devolver, então nunca devolve 2 vezes.
+  if (A2E_FAILED.indexOf(st) >= 0) await a2eSettlePending(tid, true, 'falhou no detail do app (' + st + ')');
+  else if (A2E_DONE.indexOf(st) >= 0) await a2eSettlePending(tid, false, 'concluida no detail do app (' + st + ')');
 }
 async function proxyUpstream(res, upstreamUrl, method, headers, bodyBuf, charge) {
   // charge: {user, cost} | null — desconta antes, devolve se a IA falhar.
@@ -683,7 +788,7 @@ async function proxyUpstream(res, upstreamUrl, method, headers, bodyBuf, charge)
   }
   const text = await up.text();
   if (!up.ok && charge) { charge.user.credits += charge.cost; await S.updateUser(charge.user); }
-  else if (charge && up.ok && method === 'POST' && upstreamUrl.indexOf('https://api.a2e.ai') === 0
+  else if (charge && up.ok && method === 'POST' && upstreamUrl.indexOf(A2E_BASE_URL) === 0
     && /(\/start|\/add|\/generate|\/training)(\?|$)/i.test(upstreamUrl)) {
     // v1.9.2 (a): criação de tarefa da A2E com HTTP 200 mas sem tarefa
     // criada (moderação, código de erro de negócio, data vazia) -> devolve
@@ -694,10 +799,15 @@ async function proxyUpstream(res, upstreamUrl, method, headers, bodyBuf, charge)
     if (!created) { charge.user.credits += charge.cost; await S.updateUser(charge.user); }
     else if (pj) {
       var tid = a2eTaskId(pj);
-      if (tid) A2E_PENDING.set(tid, { userId: charge.user.id, cost: charge.cost, at: Date.now() });
+      // v1.9.13: só anota tarefa pendente quando não há resultado pronto
+      // e o detail existe; a anotação é salva em settings (persiste).
+      if (tid && !a2eHasResultUrl(pj)) {
+        var durl = a2eDetailUrl(upstreamUrl, tid);
+        if (durl) await a2ePendingAdd({ tid: tid, userId: charge.user.id, cost: charge.cost, detailUrl: durl, at: Date.now() });
+      }
     }
   }
-  else if (up.ok && method === 'GET' && upstreamUrl.indexOf('https://api.a2e.ai') === 0) {
+  else if (up.ok && method === 'GET' && upstreamUrl.indexOf(A2E_BASE_URL) === 0) {
     // v1.9.2 (b): o app acompanha a tarefa por GET detail; se a resposta
     // mostra falha terminal, devolve os créditos uma única vez.
     try { await a2eObserveDetail(upstreamUrl, text); } catch (e) { /* nunca quebra a resposta */ }
@@ -1879,7 +1989,7 @@ const server = http.createServer(async function (req, res) {
       if (body && body.length) { try { bodyJson = JSON.parse(body.toString('utf8')); } catch (e) { bodyJson = null; } }
       const cost = req.method === 'POST' ? a2eCost(rest, bodyJson) : 0;
       if (!needCredits(res, user, cost)) return;
-      return proxyUpstream(res, 'https://api.a2e.ai' + rest + u.search, req.method,
+      return proxyUpstream(res, A2E_BASE_URL + rest + u.search, req.method,
         { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + A2E_KEY }, body,
         cost ? { user: user, cost: cost } : null);
     }
