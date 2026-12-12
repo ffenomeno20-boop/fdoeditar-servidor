@@ -13,6 +13,18 @@
  *   guardado aqui. Cada uso de IA desconta do saldo ANTES de chamar a IA;
  *   se a IA falhar, o valor é devolvido. Sem saldo, o servidor responde
  *   402 "Créditos insuficientes" e nada é chamado.
+ * - v1.9.14 — SÓ SERVIDOR (sem APK novo): painel do dono na web
+ *   (GET /painel-do-dono, só o dono, com login + PIN): todas as funções
+ *   de dono que antes só existiam no servidor/SQL passam a ter tela —
+ *   ver usuários, ver pedidos/compras, colocar e tirar créditos, ver
+ *   tarefas da A2E aguardando reembolso, desbloquear cadastro bloqueado
+ *   (reg_dev_/reg_ip_), criar/trocar o PIN, gerar novo código de
+ *   recuperação, ver preços/pacotes e a chave Pix antiga. Novas rotas
+ *   só do dono: GET /api/owner/users, /api/owner/orders,
+ *   /api/owner/pending, /api/owner/blocks e POST /api/owner/unblock,
+ *   todas com a sessão do dono (isOwner) — nenhuma senha, hash ou chave
+ *   aparece em resposta nenhuma. Nada muda no app, nos preços, no
+ *   Mercado Pago, no reembolso da A2E (v1.9.13) nem no APK.
  * - v1.9.13 — SÓ SERVIDOR (sem APK novo): correção urgente do reembolso
  *   da A2E. Antes, a tarefa cobrada ficava só na memória do servidor
  *   (A2E_PENDING) e só era devolvida se o app continuasse acompanhando
@@ -59,6 +71,12 @@
  *   não existe mais Pix manual (chave do Nubank) na compra.
  *   O token nunca aparece em resposta nem em log.
  */
+/* v1.9.14-web — SÓ SERVIDOR (sem APK novo).
+   Feito a partir do server-v1.9.13-web.js: só VERSION (1.9.13 -> 1.9.14)
+   e o painel do dono na web (v1.9.14, ver o topo do arquivo).
+   APK_NAME continua FDOeditar-v1.9.9.apk, WEB_ASSETS, preços, pacotes,
+   rotas, Mercado Pago, Supabase, Tavily, Gemini, endpoints A2E e o
+   reembolso da A2E (v1.9.13) iguais.
 /* v1.9.13-web — SÓ SERVIDOR (sem APK novo).
    Feito a partir do server-v1.9.12-web.js: só VERSION (1.9.12 -> 1.9.13)
    e a correção do reembolso da A2E (v1.9.13, ver o topo do arquivo).
@@ -89,7 +107,7 @@ const crypto = require('crypto');
 const { URL } = require('url');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.9.13';
+const VERSION = '1.9.14';
 /* v1.8.2 — conta do dono (painel escondido com PIN, chave Pix no servidor).
    O dono é identificado pelo e-mail; troque por OWNER_EMAIL no ambiente
    se a conta do dono mudar. O e-mail do dono NÃO é segredo (é o login
@@ -290,6 +308,10 @@ const store = {
     async updateOrder(order) { saveDb(); return order; },
     async listOrdersByUser(userId) { return DB.orders.filter(function (o) { return o.userId === userId; }); },
     async listPendingOrders() { return DB.orders.filter(function (o) { return o.status === 'pending'; }); },
+    async listAllUsers() { return DB.users.slice(); },
+    async listAllOrders() { return DB.orders.slice(); },
+    async listSettings() { return Object.keys(DB.settings).map(function (k) { return { key: k, value: DB.settings[k] }; }); },
+    async deleteSetting(key) { delete DB.settings[key]; saveDb(); },
     async getSetting(key) { return DB.settings[key] || ''; },
     async setSetting(key, value) { DB.settings[key] = String(value); saveDb(); }
   },
@@ -330,6 +352,20 @@ const store = {
     async listPendingOrders() {
       const rows = await sbList('orders?status=eq.pending&order=created_at.desc&select=*');
       return rows.map(rowToOrder);
+    },
+    async listAllUsers() {
+      const rows = await sbList('users?order=created_at.desc&select=*');
+      return rows.map(rowToUser);
+    },
+    async listAllOrders() {
+      const rows = await sbList('orders?order=created_at.desc&select=*');
+      return rows.map(rowToOrder);
+    },
+    async listSettings() {
+      return await sbList('settings?select=key,value');
+    },
+    async deleteSetting(key) {
+      await sbWrite('settings?key=eq.' + encodeURIComponent(key), 'DELETE', null);
     },
     async getSetting(key) {
       const row = await sbOne('settings?key=eq.' + encodeURIComponent(key) + '&select=*');
@@ -1584,6 +1620,13 @@ const APK_NAME = 'FDOeditar-v1.9.9.apk';
 function apkAvailable() {
   try { return fs.existsSync(APK_FILE) && fs.statSync(APK_FILE).size > 100000; } catch (e) { return false; }
 }
+/* v1.9.14 — painel do dono na web (GET /painel-do-dono). Página só do
+   dono: login com e-mail+senha da conta do dono, depois o PIN de 4
+   números (POST /api/owner/unlock, o mesmo do app). Sem link no site
+   comum e sem link no menu do usuário. A página NÃO contém senha, hash
+   ou chave: tudo que ela mostra vem das rotas /api/owner/*, que exigem
+   a sessão do dono (isOwner). */
+const OWNER_PANEL_HTML = "<!DOCTYPE html>\n<html lang=\"pt-BR\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Painel do Dono \u2014 FDOeditar</title>\n<style>\n*{box-sizing:border-box}\nbody{margin:0;background:#FBF7F4;color:#20130B;font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif}\nheader{background:#481800;color:#FBF7F4;padding:14px 16px}\nheader h1{margin:0;font-size:20px}\nheader p{margin:4px 0 0;font-size:13px;color:#D8D8D8}\nmain{max-width:900px;margin:0 auto;padding:12px 12px 40px}\n.card{background:#fff;border:1px solid #EADFD6;border-radius:12px;padding:14px;margin:12px 0}\n.card h2{margin:0 0 4px;font-size:17px;color:#7A4320}\n.card p.expl{margin:0 0 10px;font-size:13px;color:#5A4638}\nlabel{display:block;font-size:13px;margin:8px 0 3px}\ninput,select{width:100%;padding:10px;border:1px solid #EADFD6;border-radius:8px;font-size:15px;background:#fff;color:#20130B}\nbutton{background:#A8602F;color:#fff;border:0;border-radius:8px;padding:11px 16px;font-size:15px;margin:6px 6px 0 0;cursor:pointer}\nbutton.sec{background:#fff;color:#7A4320;border:1px solid #A8602F}\nbutton.danger{background:#8a2a1d}\nbutton:disabled{opacity:.5}\ntable{width:100%;border-collapse:collapse;font-size:13px}\nth,td{border-bottom:1px solid #EADFD6;padding:7px 4px;text-align:left;vertical-align:top}\nth{color:#7A4320}\n.muted{color:#5A4638;font-size:13px}\n.ok{color:#2e6b34;font-weight:700}\n.pend{color:#8a5a00;font-weight:700}\n.err{color:#8a2a1d;font-weight:700}\n.row{display:flex;gap:8px;flex-wrap:wrap}\n.row>*{flex:1;min-width:140px}\n.badge{display:inline-block;background:#FBF7F4;border:1px solid #EADFD6;border-radius:20px;padding:4px 10px;margin:2px 4px 2px 0;font-size:13px}\n.search{margin:8px 0}\n.hidden{display:none}\ncode{background:#FBF7F4;padding:1px 5px;border-radius:4px}\n</style>\n</head>\n<body>\n<header><h1>Painel do Dono \u2014 FDOeditar</h1><p>S\u00f3 voc\u00ea v\u00ea esta p\u00e1gina. Nenhuma senha aparece aqui. Vers\u00e3o do servidor: <span id=\"versao\">\u2026</span></p></header>\n<main>\n<div id=\"msg\" class=\"muted\"></div>\n\n<div class=\"card\" id=\"boxLogin\">\n  <h2>1. Entrar como dono</h2>\n  <p class=\"expl\">Use o mesmo e-mail e a mesma senha da sua conta no aplicativo. Depois, digite o seu PIN de 4 n\u00fameros (o mesmo do painel escondido do aplicativo).</p>\n  <label>Seu e-mail</label><input id=\"email\" type=\"email\" autocomplete=\"username\" placeholder=\"seu e-mail\">\n  <label>Sua senha</label><input id=\"senha\" type=\"password\" autocomplete=\"current-password\" placeholder=\"sua senha\">\n  <button id=\"btnLogin\">Entrar</button>\n  <p class=\"muted\">Esqueceu a senha? Use o aplicativo: na tela de login, \u201cEsqueci a senha\u201d com o seu c\u00f3digo de recupera\u00e7\u00e3o.</p>\n</div>\n\n<div class=\"card hidden\" id=\"boxPin\">\n  <h2>2. PIN do dono</h2>\n  <p class=\"expl\">Digite o PIN de 4 n\u00fameros. Ele protege o painel: sem o PIN certo, ningu\u00e9m abre os dados, mesmo sabendo o endere\u00e7o da p\u00e1gina.</p>\n  <label>PIN (4 n\u00fameros)</label><input id=\"pin\" type=\"password\" inputmode=\"numeric\" maxlength=\"4\" placeholder=\"\u2022\u2022\u2022\u2022\">\n  <button id=\"btnPin\">Abrir o painel</button>\n  <p class=\"muted\" id=\"pinMsg\"></p>\n  <hr>\n  <p class=\"expl\"><b>Esqueceu o PIN?</b> Troque aqui com o seu c\u00f3digo de recupera\u00e7\u00e3o \u2014 n\u00e3o precisa do PIN antigo.</p>\n  <label>Seu c\u00f3digo de recupera\u00e7\u00e3o</label><input id=\"pinCodEsqueci\" placeholder=\"XXXX-XXXX-XXXX\">\n  <label>PIN novo (4 n\u00fameros)</label><input id=\"pinNovoEsqueci\" type=\"password\" inputmode=\"numeric\" maxlength=\"4\" placeholder=\"\u2022\u2022\u2022\u2022\">\n  <button class=\"sec\" id=\"btnPinEsqueci\">Trocar o PIN com o c\u00f3digo</button>\n  <p class=\"muted\" id=\"pinEsqMsg\"></p>\n</div>\n\n<div id=\"painel\" class=\"hidden\">\n  <div class=\"card\"><h2>Resumo</h2><p class=\"expl\">N\u00fameros gerais do aplicativo, atualizados agora.</p><div id=\"resumo\"></div>\n  <button class=\"sec\" id=\"btnAtualizar\">Atualizar tudo</button>\n  <button class=\"sec\" id=\"btnSair\">Sair do painel</button></div>\n\n  <div class=\"card\"><h2>Usu\u00e1rios \u2014 todos</h2>\n  <p class=\"expl\">Todas as contas do aplicativo, da mais nova para a mais antiga. \u201cC\u00f3digo anotado\u201d diz se a pessoa j\u00e1 anotou o c\u00f3digo de recupera\u00e7\u00e3o dela \u2014 o c\u00f3digo em si nunca aparece aqui.</p>\n  <input class=\"search\" id=\"buscaUser\" placeholder=\"Buscar por nome ou e-mail\u2026\">\n  <div id=\"users\"></div></div>\n\n  <div class=\"card\"><h2>Colocar ou tirar cr\u00e9ditos</h2>\n  <p class=\"expl\">Voc\u00ea tem o controle total: coloca cr\u00e9dito para presentear ou devolver, e tira cr\u00e9dito quando precisar. O saldo nunca fica abaixo de zero. Confirme antes de apertar, porque o valor muda na hora.</p>\n  <label>E-mail do usu\u00e1rio</label><input id=\"ajEmail\" type=\"email\" placeholder=\"e-mail do usu\u00e1rio\">\n  <div class=\"row\"><div><label>Quantidade de cr\u00e9ditos</label><input id=\"ajQtd\" type=\"number\" min=\"1\" value=\"10\"></div>\n  <div><label>O que fazer</label><select id=\"ajAcao\"><option value=\"add\">Colocar cr\u00e9ditos (+)</option><option value=\"remove\">Tirar cr\u00e9ditos (\u2212)</option></select></div></div>\n  <button id=\"btnAjustar\">Aplicar</button><span id=\"ajMsg\" class=\"muted\"></span></div>\n\n  <div class=\"card\"><h2>Compras \u2014 quem comprou e quem pagou</h2>\n  <p class=\"expl\">Todos os pedidos de cr\u00e9ditos. \u201cLiberado\u201d quer dizer que o pagamento foi confirmado e os cr\u00e9ditos j\u00e1 ca\u00edram na conta da pessoa. \u201cPendente\u201d quer dizer que o Pix ainda n\u00e3o foi confirmado.</p>\n  <div id=\"orders\"></div></div>\n\n  <div class=\"card\"><h2>Tarefas da A2E aguardando</h2>\n  <p class=\"expl\">Gera\u00e7\u00f5es que j\u00e1 foram cobradas e ainda est\u00e3o esperando o resultado da A2E. O servidor confere sozinho a cada 1 minuto: se falhar, devolve o cr\u00e9dito sozinho; se concluir, some daqui. Se ficar parada mais de 6 horas, o servidor devolve sozinho tamb\u00e9m.</p>\n  <div id=\"pending\"></div></div>\n\n  <div class=\"card\"><h2>Bloqueios de cadastro \u2014 desbloquear algu\u00e9m</h2>\n  <p class=\"expl\">O aplicativo s\u00f3 permite 1 conta por aparelho (para sempre) e 1 por internet a cada 24 horas. Quando algu\u00e9m perde a conta e tenta criar outra no mesmo celular, aparece aqui. Apertar \u201cDesbloquear\u201d apaga esse bloqueio e a pessoa pode criar a conta de novo.</p>\n  <div id=\"blocks\"></div></div>\n\n  <div class=\"card\"><h2>Seguran\u00e7a do dono \u2014 PIN e c\u00f3digo de recupera\u00e7\u00e3o</h2>\n  <p class=\"expl\">Aqui voc\u00ea cuida da sua pr\u00f3pria seguran\u00e7a. \u201cCriar PIN\u201d s\u00f3 funciona se voc\u00ea ainda n\u00e3o tem PIN. \u201cTrocar o PIN\u201d pede o seu c\u00f3digo de recupera\u00e7\u00e3o. \u201cGerar novo c\u00f3digo\u201d pede a sua senha atual e mostra um c\u00f3digo novo UMA VEZ \u2014 anote na hora, porque o c\u00f3digo antigo para de valer e o novo nunca mais aparece.</p>\n  <div class=\"row\"><div><label>PIN novo (4 n\u00fameros)</label><input id=\"pinNovo\" type=\"password\" inputmode=\"numeric\" maxlength=\"4\" placeholder=\"\u2022\u2022\u2022\u2022\"></div>\n  <div><label>Repetir o PIN novo</label><input id=\"pinNovo2\" type=\"password\" inputmode=\"numeric\" maxlength=\"4\" placeholder=\"\u2022\u2022\u2022\u2022\"></div></div>\n  <button id=\"btnCriarPin\">Criar PIN</button>\n  <button class=\"sec\" id=\"btnTrocarPin\">Trocar o PIN (com c\u00f3digo de recupera\u00e7\u00e3o)</button>\n  <div class=\"row\"><div><label>Seu c\u00f3digo de recupera\u00e7\u00e3o (para trocar o PIN)</label><input id=\"pinCod\" placeholder=\"XXXX-XXXX-XXXX\"></div></div>\n  <div class=\"row\"><div><label>Sua senha atual (para gerar novo c\u00f3digo)</label><input id=\"recSenha\" type=\"password\" placeholder=\"sua senha\"></div></div>\n  <button class=\"sec\" id=\"btnNovoCodigo\">Gerar novo c\u00f3digo de recupera\u00e7\u00e3o</button>\n  <p id=\"segMsg\" class=\"muted\"></p></div>\n\n  <div class=\"card\"><h2>Pre\u00e7os e pacotes</h2>\n  <p class=\"expl\">Os pacotes que os clientes veem no aplicativo. O pre\u00e7o que vale para todo mundo \u00e9 o do servidor \u2014 o pre\u00e7o n\u00e3o muda por aqui. Para mudar um pre\u00e7o, \u00e9 preciso mudar o arquivo do servidor e subir de novo.</p>\n  <div id=\"prices\"></div></div>\n\n  <div class=\"card\"><h2>Pagamento por Pix \u2014 Mercado Pago</h2>\n  <p class=\"expl\">A compra \u00e9 s\u00f3 pelo Mercado Pago: o cliente paga o Pix e os cr\u00e9ditos caem sozinhos quando o pagamento \u00e9 confirmado. A confirma\u00e7\u00e3o manual de pedido existe no servidor, mas est\u00e1 desligada porque o token de administrador (ADMIN_TOKEN) n\u00e3o est\u00e1 configurado \u2014 e n\u00e3o faz falta, porque o Mercado Pago confirma sozinho.</p>\n  <div id=\"mp\"></div></div>\n\n  <div class=\"card\"><h2>Chave Pix antiga (n\u00e3o usada na compra)</h2>\n  <p class=\"expl\">Esta chave \u00e9 do tempo do Pix manual, que foi removido. Hoje a compra \u00e9 s\u00f3 pelo Mercado Pago e esta chave n\u00e3o \u00e9 usada. Ela continua aqui s\u00f3 para voc\u00ea ver ou guardar \u2014 mudar aqui n\u00e3o muda a compra de ningu\u00e9m.</p>\n  <label>Chave Pix antiga</label><input id=\"pixKey\" placeholder=\"(vazia)\">\n  <button id=\"btnPixVer\">Ver chave salva</button>\n  <button class=\"sec\" id=\"btnPixSalvar\">Salvar chave</button>\n  <span id=\"pixMsg\" class=\"muted\"></span></div>\n</div>\n</main>\n<script>\n(function(){\nvar token = sessionStorage.getItem('fdo.ownerPanelToken') || '';\nvar pinOk = false;\nfunction el(id){return document.getElementById(id);}\nfunction msg(t, isErr){var m=el('msg'); m.textContent=t; m.className=isErr?'err':'muted';}\nfunction fmtData(ms){if(!ms) return '\u2014'; var d=new Date(ms); return d.toLocaleDateString('pt-BR')+' '+d.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'});}\nfunction brl(v){return 'R$ '+Number(v||0).toFixed(2).replace('.',',');}\nasync function api(path, opts){\n  opts = opts || {};\n  opts.headers = Object.assign({'Content-Type':'application/json'}, opts.headers||{});\n  if(token) opts.headers['Authorization']='Bearer '+token;\n  var r = await fetch(path, opts);\n  var j = null; try{ j = await r.json(); }catch(e){}\n  if(!r.ok){ var m=(j&&j.error&&j.error.message)||('Erro '+r.status); throw new Error(m); }\n  return j;\n}\nfunction showPanel(){ el('boxLogin').classList.add('hidden'); el('boxPin').classList.add('hidden'); el('painel').classList.remove('hidden'); }\nasync function tryResume(){\n  if(!token) return;\n  try{ var me = await api('/api/me'); if(me && me.isOwner){ window._ownerEmail = me.email; el('boxLogin').classList.add('hidden'); el('boxPin').classList.remove('hidden'); msg('Voc\u00ea j\u00e1 est\u00e1 logado. Digite o PIN para abrir o painel.'); } else { token=''; sessionStorage.removeItem('fdo.ownerPanelToken'); } }catch(e){ token=''; sessionStorage.removeItem('fdo.ownerPanelToken'); }\n}\nel('btnLogin').onclick = async function(){\n  var email = el('email').value.trim().toLowerCase(), senha = el('senha').value;\n  if(!email || !senha){ msg('Digite o e-mail e a senha.', true); return; }\n  try{\n    var r = await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:email,password:senha})});\n    var j = await r.json();\n    if(!r.ok) throw new Error((j.error&&j.error.message)||'Erro ao entrar.');\n    var me = j.user || {};\n    if(!me.isOwner){ msg('Esta conta n\u00e3o \u00e9 a do dono. S\u00f3 o dono abre este painel.', true); return; }\n    token = j.token; sessionStorage.setItem('fdo.ownerPanelToken', token); window._ownerEmail = me.email;\n    el('boxLogin').classList.add('hidden'); el('boxPin').classList.remove('hidden');\n    msg('Login certo. Agora digite o PIN de 4 n\u00fameros.');\n  }catch(e){ msg(e.message, true); }\n};\nel('btnPin').onclick = async function(){\n  var pin = el('pin').value.trim();\n  if(!/^\\d{4}$/.test(pin)){ el('pinMsg').textContent='O PIN tem 4 n\u00fameros.'; return; }\n  try{ await api('/api/owner/unlock',{method:'POST',body:JSON.stringify({pin:pin})}); pinOk=true; showPanel(); await carregar(); msg('Painel aberto.'); }\n  catch(e){ el('pinMsg').textContent=e.message; }\n};\nel('btnPinEsqueci').onclick = async function(){\n  var cod = el('pinCodEsqueci').value.trim(), p1 = el('pinNovoEsqueci').value.trim();\n  if(!cod){ el('pinEsqMsg').textContent='Digite o seu c\u00f3digo de recupera\u00e7\u00e3o.'; return; }\n  if(!/^\\d{4}$/.test(p1)){ el('pinEsqMsg').textContent='O PIN novo precisa ter 4 n\u00fameros.'; return; }\n  try{ await api('/api/owner/pin-reset',{method:'POST',body:JSON.stringify({email:window._ownerEmail||'',code:cod,pin:p1,pinConfirm:p1})}); el('pinEsqMsg').textContent='PIN trocado. Agora digite o PIN novo acima para abrir o painel.'; }\n  catch(e){ el('pinEsqMsg').textContent=e.message; }\n};\nel('btnSair').onclick = async function(){ try{ await api('/api/auth/logout',{method:'POST',body:'{}'}); }catch(e){} token=''; pinOk=false; sessionStorage.removeItem('fdo.ownerPanelToken'); location.reload(); };\nel('btnAtualizar').onclick = carregar;\nel('buscaUser').oninput = function(){ renderUsers(window._users||[]); };\nasync function carregar(){\n  if(!pinOk) return;\n  try{\n    var h = await fetch('/health').then(function(r){return r.json();});\n    el('versao').textContent = h.version || '\u2014';\n    var users = (await api('/api/owner/users')).users || [];\n    var orders = (await api('/api/owner/orders')).orders || [];\n    var pending = (await api('/api/owner/pending')).pending || [];\n    var blocks = (await api('/api/owner/blocks')).blocks || [];\n    var prices = await api('/api/prices');\n    window._users = users; window._orders = orders;\n    var totalCred = users.reduce(function(a,u){return a+(u.credits||0);},0);\n    var pagos = orders.filter(function(o){return o.liberado;});\n    var totalPago = pagos.reduce(function(a,o){return a+(o.price||0);},0);\n    el('resumo').innerHTML =\n      '<span class=\"badge\">Usu\u00e1rios: <b>'+users.length+'</b></span>'+\n      '<span class=\"badge\">Cr\u00e9ditos de todos: <b>'+totalCred+'</b></span>'+\n      '<span class=\"badge\">Pedidos: <b>'+orders.length+'</b></span>'+\n      '<span class=\"badge\">Pagos e liberados: <b>'+pagos.length+'</b></span>'+\n      '<span class=\"badge\">Total recebido: <b>'+brl(totalPago)+'</b></span>'+\n      '<span class=\"badge\">Tarefas aguardando: <b>'+pending.length+'</b></span>'+\n      '<span class=\"badge\">Bloqueios: <b>'+blocks.length+'</b></span>'+\n      '<div class=\"muted\">Servidor: A2E '+(h.a2e?'ligada':'desligada')+' \u00b7 Mercado Pago '+(h.mp?'ligado':'desligado')+' \u00b7 Supabase '+(h.supabase?'ligado':'desligado')+'</div>';\n    renderUsers(users); renderOrders(orders); renderPending(pending); renderBlocks(blocks);\n    el('prices').innerHTML = (prices.packs||[]).map(function(p){ return '<span class=\"badge\">'+p.credits+' cr\u00e9ditos \u2014 <b>'+brl(p.price)+'</b></span>'; }).join('') + '<p class=\"muted\">Pre\u00e7o por uso (servidor): texto do chat 1 cr\u00e9dito \u00b7 foto no chat 5 \u00b7 v\u00eddeo do Gemini 100.</p>';\n    el('mp').innerHTML = '<p class=\"muted\">Mercado Pago: <b>'+(h.mp?'ligado':'desligado')+'</b>. Se estiver desligado, a compra por Pix fica indispon\u00edvel at\u00e9 o dono configurar o token no servidor (Render). Confirma\u00e7\u00e3o manual de pedido: <b>desligada</b> (ADMIN_TOKEN n\u00e3o configurado) \u2014 n\u00e3o faz falta, o Mercado Pago confirma sozinho.</p>';\n    msg('Dados atualizados.');\n  }catch(e){ msg(e.message, true); }\n}\nfunction renderUsers(users){\n  var q = (el('buscaUser').value||'').toLowerCase();\n  var list = users.filter(function(u){ return !q || (u.name||'').toLowerCase().indexOf(q)>=0 || (u.email||'').toLowerCase().indexOf(q)>=0; });\n  if(!list.length){ el('users').innerHTML='<p class=\"muted\">Nenhum usu\u00e1rio encontrado.</p>'; return; }\n  el('users').innerHTML = '<table><tr><th>Nome</th><th>E-mail</th><th>Cr\u00e9ditos</th><th>Cadastro</th><th>C\u00f3digo anotado</th><th></th></tr>'+\n    list.map(function(u){ return '<tr><td>'+esc(u.name)+(u.isOwner?' (dono)':'')+'</td><td>'+esc(u.email)+'</td><td><b>'+u.credits+'</b></td><td>'+fmtData(u.createdAt)+'</td><td>'+(u.recoveryAnotado?'Sim':'N\u00e3o')+'</td>'+\n    '<td><button class=\"sec\" data-email=\"'+esc(u.email)+'\" data-act=\"add\">+10</button> <button class=\"sec\" data-email=\"'+esc(u.email)+'\" data-act=\"remove\">\u221210</button></td></tr>'; }).join('')+'</table>'+\n    '<p class=\"muted\">Os bot\u00f5es +10 e \u221210 mudam o saldo na hora. Para outro valor, use a se\u00e7\u00e3o \u201cColocar ou tirar cr\u00e9ditos\u201d.</p>';\n  el('users').querySelectorAll('button[data-email]').forEach(function(b){\n    b.onclick = async function(){ await ajustar(b.getAttribute('data-email'), b.getAttribute('data-act')==='add'?10:-10); };\n  });\n}\nfunction renderOrders(orders){\n  if(!orders.length){ el('orders').innerHTML='<p class=\"muted\">Nenhum pedido ainda.</p>'; return; }\n  el('orders').innerHTML = '<table><tr><th>Quem comprou</th><th>Pacote</th><th>Pagou</th><th>Data</th><th>Cr\u00e9ditos liberados?</th></tr>'+\n    orders.map(function(o){ return '<tr><td>'+esc(o.buyerName)+'<br><span class=\"muted\">'+esc(o.buyerEmail)+'</span></td><td>'+o.credits+' cr\u00e9ditos</td><td>'+brl(o.price)+'</td><td>'+fmtData(o.createdAt)+'</td><td class=\"'+(o.liberado?'ok':'pend')+'\">'+(o.liberado?'Sim \u2014 liberado':'N\u00e3o \u2014 pendente')+'</td></tr>'; }).join('')+'</table>';\n}\nfunction renderPending(pending){\n  if(!pending.length){ el('pending').innerHTML='<p class=\"muted\">Nenhuma tarefa aguardando. Tudo certo.</p>'; return; }\n  el('pending').innerHTML = '<table><tr><th>Usu\u00e1rio</th><th>Cr\u00e9ditos em espera</th><th>Desde</th></tr>'+\n    pending.map(function(p){ return '<tr><td>'+esc(p.userName||p.userEmail)+'<br><span class=\"muted\">'+esc(p.userEmail)+'</span></td><td>'+p.cost+'</td><td>'+fmtData(p.createdAt)+'</td></tr>'; }).join('')+'</table>';\n}\nfunction renderBlocks(blocks){\n  if(!blocks.length){ el('blocks').innerHTML='<p class=\"muted\">Nenhum bloqueio. Ningu\u00e9m est\u00e1 impedido de criar conta.</p>'; return; }\n  el('blocks').innerHTML = '<table><tr><th>Tipo</th><th>Conta criada</th><th>Data</th><th></th></tr>'+\n    blocks.map(function(b){ return '<tr><td>'+b.kind+'</td><td>'+esc(b.email)+'</td><td>'+fmtData(b.createdAt)+'</td><td><button class=\"sec\" data-key=\"'+esc(b.key)+'\">Desbloquear</button></td></tr>'; }).join('')+'</table>';\n  el('blocks').querySelectorAll('button[data-key]').forEach(function(btn){\n    btn.onclick = async function(){\n      if(!confirm('Desbloquear este aparelho/internet? A pessoa vai poder criar uma conta nova.')) return;\n      try{ await api('/api/owner/unblock',{method:'POST',body:JSON.stringify({key:btn.getAttribute('data-key')})}); msg('Desbloqueado.'); await carregar(); }\n      catch(e){ msg(e.message, true); }\n    };\n  });\n}\nasync function ajustar(email, delta){\n  if(!email || !delta){ msg('Informe o e-mail e a quantidade.', true); return; }\n  var acao = delta>0 ? 'COLOCAR '+delta+' cr\u00e9ditos para ' : 'TIRAR '+Math.abs(delta)+' cr\u00e9ditos de ';\n  if(!confirm(acao+email+'?')) return;\n  try{\n    var r = await api('/api/owner/adjust-credits',{method:'POST',body:JSON.stringify({email:email,delta:delta})});\n    el('ajMsg').textContent = 'Pronto. Saldo novo de '+email+': '+r.credits+' cr\u00e9ditos.';\n    msg('Cr\u00e9ditos atualizados.'); await carregar();\n  }catch(e){ el('ajMsg').textContent=e.message; msg(e.message, true); }\n}\nel('btnAjustar').onclick = async function(){\n  var email = el('ajEmail').value.trim().toLowerCase();\n  var qtd = parseInt(el('ajQtd').value,10);\n  if(!email || !qtd || qtd<=0){ el('ajMsg').textContent='Informe o e-mail e uma quantidade maior que zero.'; return; }\n  await ajustar(email, el('ajAcao').value==='add'?qtd:-qtd);\n};\nel('btnCriarPin').onclick = async function(){\n  var p1=el('pinNovo').value.trim(), p2=el('pinNovo2').value.trim();\n  if(!/^\\d{4}$/.test(p1) || p1!==p2){ el('segMsg').textContent='O PIN precisa ter 4 n\u00fameros e os dois campos iguais.'; return; }\n  try{ await api('/api/owner/pin-setup',{method:'POST',body:JSON.stringify({pin:p1,pinConfirm:p2})}); el('segMsg').textContent='PIN criado. Use este PIN para abrir o painel da pr\u00f3xima vez.'; }\n  catch(e){ el('segMsg').textContent=e.message; }\n};\nel('btnTrocarPin').onclick = async function(){\n  var p1=el('pinNovo').value.trim(), p2=el('pinNovo2').value.trim(), cod=el('pinCod').value.trim();\n  if(!/^\\d{4}$/.test(p1) || p1!==p2){ el('segMsg').textContent='O PIN precisa ter 4 n\u00fameros e os dois campos iguais.'; return; }\n  if(!cod){ el('segMsg').textContent='Digite o seu c\u00f3digo de recupera\u00e7\u00e3o.'; return; }\n  try{ await api('/api/owner/pin-reset',{method:'POST',body:JSON.stringify({email:(window._ownerEmail||''),code:cod,pin:p1,pinConfirm:p2})}); el('segMsg').textContent='PIN trocado.'; }\n  catch(e){ el('segMsg').textContent=e.message; }\n};\nel('btnNovoCodigo').onclick = async function(){\n  var senha=el('recSenha').value;\n  if(!senha){ el('segMsg').textContent='Digite a sua senha atual.'; return; }\n  if(!confirm('Vai gerar um c\u00f3digo NOVO. O c\u00f3digo antigo para de valer. Anote o novo na hora. Continuar?')) return;\n  try{ var r=await api('/api/auth/recovery-regenerate',{method:'POST',body:JSON.stringify({password:senha})});\n    el('segMsg').innerHTML='Seu c\u00f3digo NOVO \u00e9: <b>'+r.recoveryCode+'</b> \u2014 anote agora, ele n\u00e3o aparece de novo. O antigo n\u00e3o vale mais.';\n  }catch(e){ el('segMsg').textContent=e.message; }\n};\nel('btnPixVer').onclick = async function(){\n  try{ var r=await api('/api/owner/pixkey'); el('pixKey').value=r.key||''; el('pixMsg').textContent=r.key?'Chave carregada.':'Nenhuma chave salva.'; }\n  catch(e){ el('pixMsg').textContent=e.message; }\n};\nel('btnPixSalvar').onclick = async function(){\n  try{ await api('/api/owner/pixkey',{method:'POST',body:JSON.stringify({key:el('pixKey').value.trim()})}); el('pixMsg').textContent='Chave salva (s\u00f3 para registro \u2014 n\u00e3o muda a compra).'; }\n  catch(e){ el('pixMsg').textContent=e.message; }\n};\nfunction esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;'); }\ntryResume();\n})();\n</script>\n</body>\n</html>\n";
 /* Verificação do Google Search Console (v1.9.11-web): o Google pediu
    este arquivo HTML na raiz do site para provar que o site é do dono.
    O conteúdo é uma linha só e fica embutido aqui (não precisa subir
@@ -1846,6 +1889,69 @@ const server = http.createServer(async function (req, res) {
       return send(res, 200, { ok: true, email: target.email, credits: target.credits });
     }
 
+    /* v1.9.14 — painel do dono: dados só do dono (sessão do dono,
+       isOwner). NUNCA devolvem senha, hash de senha, hash de PIN, hash
+       de código de recuperação nem chave. O painel (/painel-do-dono)
+       usa estas rotas; o app comum não as chama. */
+    if (pathname === '/api/owner/users' && req.method === 'GET') {
+      if (!isOwner(user)) return err(res, 403, 'Acesso negado.');
+      const all = await S.listAllUsers();
+      all.sort(function (a, b) { return (b.createdAt || 0) - (a.createdAt || 0); });
+      return send(res, 200, { users: all.map(function (u) {
+        return { id: u.id, name: u.name, email: u.email, credits: u.credits || 0,
+          createdAt: u.createdAt || 0, isOwner: isOwner(u),
+          recoveryAnotado: !!u.recoveryShown };
+      }) });
+    }
+    if (pathname === '/api/owner/orders' && req.method === 'GET') {
+      if (!isOwner(user)) return err(res, 403, 'Acesso negado.');
+      const allUsers = await S.listAllUsers();
+      const byId = {};
+      allUsers.forEach(function (u) { byId[u.id] = u; });
+      const all = await S.listAllOrders();
+      all.sort(function (a, b) { return (b.createdAt || 0) - (a.createdAt || 0); });
+      return send(res, 200, { orders: all.slice(0, 500).map(function (o) {
+        const buyer = byId[o.userId] || {};
+        return { id: o.id, buyerName: buyer.name || '(conta apagada)', buyerEmail: buyer.email || '',
+          credits: o.credits, price: o.price, status: o.status,
+          createdAt: o.createdAt || 0, confirmedAt: o.confirmedAt || null,
+          liberado: o.status === 'confirmed' };
+      }) });
+    }
+    if (pathname === '/api/owner/pending' && req.method === 'GET') {
+      if (!isOwner(user)) return err(res, 403, 'Acesso negado.');
+      const allUsers = await S.listAllUsers();
+      const byId = {};
+      allUsers.forEach(function (u) { byId[u.id] = u; });
+      return send(res, 200, { pending: a2ePendingList().map(function (r) {
+        const u = byId[r.userId] || {};
+        return { taskId: r.tid, userEmail: u.email || '', userName: u.name || '',
+          cost: r.cost, createdAt: r.at };
+      }) });
+    }
+    if (pathname === '/api/owner/blocks' && req.method === 'GET') {
+      if (!isOwner(user)) return err(res, 403, 'Acesso negado.');
+      const rows = await S.listSettings();
+      const blocks = rows.filter(function (r) { return r.key.indexOf('reg_dev_') === 0 || r.key.indexOf('reg_ip_') === 0; })
+        .map(function (r) {
+          let rec = null;
+          try { rec = JSON.parse(r.value); } catch (e) { rec = null; }
+          return { key: r.key, kind: r.key.indexOf('reg_dev_') === 0 ? 'aparelho' : 'internet (IP)',
+            email: (rec && rec.email) || '', createdAt: (rec && rec.at) || 0 };
+        });
+      blocks.sort(function (a, b) { return (b.createdAt || 0) - (a.createdAt || 0); });
+      return send(res, 200, { blocks: blocks });
+    }
+    if (pathname === '/api/owner/unblock' && req.method === 'POST') {
+      if (!isOwner(user)) return err(res, 403, 'Acesso negado.');
+      const b = await readJson(req);
+      const key = String(b.key || '').trim();
+      if (!/^reg_(dev|ip)_.+/.test(key)) return err(res, 400, 'Bloqueio inválido. Só dá para apagar registros reg_dev_ ou reg_ip_.');
+      await S.deleteSetting(key);
+      try { REG_MEM.delete(key); } catch (e) { /* sem Supabase: memória já limpa acima */ }
+      return send(res, 200, { ok: true, key: key });
+    }
+
     /* --- pesquisa na internet (grátis; a resposta do Gemini continua custando 1 crédito) --- */
     if (pathname === '/api/websearch' && req.method === 'POST') {
       try {
@@ -1996,6 +2102,10 @@ const server = http.createServer(async function (req, res) {
 
     /* --- v1.9.11-web: site do FDOeditar (mesma origem, sem CORS) --- */
     if (req.method === 'GET') {
+      if (pathname === '/painel-do-dono') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(OWNER_PANEL_HTML), 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' });
+        return res.end(OWNER_PANEL_HTML);
+      }
       if (pathname === '/' || pathname === '/index.html') return sendWebAsset(res, '/');
       if (pathname === '/favicon.ico') return sendWebAsset(res, '/img/logo.png');
       if (pathname === '/google474c138f88dd5cf1.html') {
