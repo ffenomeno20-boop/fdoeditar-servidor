@@ -147,7 +147,7 @@ const { URL } = require('url');
 const zlib = require('zlib');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.9.17';
+const VERSION = '1.9.18';
 /* v1.8.2 — conta do dono (painel escondido com PIN, chave Pix no servidor).
    O dono é identificado pelo e-mail; troque por OWNER_EMAIL no ambiente
    se a conta do dono mudar. O e-mail do dono NÃO é segredo (é o login
@@ -434,6 +434,40 @@ async function findUserById(id) { return S.getUserById(id); }
 const SUPPORT_KEY_PREFIX = 'support_';
 const SUPPORT_MAX_MSGS = 100;
 const SUPPORT_MSG_MAX = 2000;
+/* v1.9.18 — mensagens do suporte somem sozinhas depois de 30 dias.
+   A poda acontece na leitura (app e painel so veem o que ainda vale),
+   na escrita (antes de salvar) e a cada 15 min na faxina (sweepUploads).
+   Mensagem sem `at` valido NUNCA e apagada (mantem por seguranca).
+   O FAQ aprendido (support_faq) NAO e tocado pela poda — fica para sempre. */
+const SUPPORT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+function supportPrune(list) {
+  if (!Array.isArray(list)) return [];
+  const now = Date.now();
+  return list.filter(function (m) {
+    if (!m || typeof m !== 'object') return false;
+    const at = Number(m.at);
+    if (!at || isNaN(at)) return true; /* sem data valida: mantem */
+    return (now - at) <= SUPPORT_RETENTION_MS;
+  });
+}
+/* v1.9.18 — faxina do suporte: poda todas as conversas guardadas.
+   Best-effort: nunca quebra o servidor (try/catch em tudo). */
+async function supportPruneAll() {
+  try {
+    const rows = await S.listSettings();
+    if (!Array.isArray(rows)) return;
+    for (let i = 0; i < rows.length; i++) {
+      try {
+        if (!rows[i] || rows[i].key.indexOf(SUPPORT_KEY_PREFIX) !== 0) continue;
+        let list = [];
+        try { list = JSON.parse(rows[i].value) || []; } catch (e) { continue; }
+        if (!Array.isArray(list) || !list.length) continue;
+        const kept = supportPrune(list);
+        if (kept.length !== list.length) await S.setSetting(rows[i].key, JSON.stringify(kept));
+      } catch (e) { /* uma conversa ruim nao para a faxina */ }
+    }
+  } catch (e) { /* faxina best-effort */ }
+}
 /* Limite por usuário: 10 mensagens por minuto (contra spam no suporte).
    Chave é o userId, não o IP — o IP do socket na Render é o do proxy,
    igual para todo mundo, então limitar por IP bloquearia gente inocente. */
@@ -968,6 +1002,9 @@ function sweepUploads() {
     const now3 = Date.now();
     REG_MEM.forEach(function (rec, key) { if (key.indexOf('reg_ip_') === 0 && now3 - rec.at > REG_WINDOW_MS) REG_MEM.delete(key); });
   } catch (e) { /* ignora */ }
+  /* v1.9.18 — faxina do suporte: mensagens com mais de 30 dias somem
+     sozinhas (best-effort, nunca quebra o servidor). */
+  try { supportPruneAll().catch(function () { /* ignora */ }); } catch (e) { /* ignora */ }
 }
 setInterval(sweepUploads, 15 * 60 * 1000).unref();
 sweepUploads();
@@ -2295,7 +2332,7 @@ const server = http.createServer(async function (req, res) {
 
     /* --- v1.9.16 — chat de suporte "Falar com o suporte" (GRÁTIS) --- */
     if (pathname === '/api/support' && req.method === 'GET') {
-      const supMsgs = await supportLoad(user.id);
+      const supMsgs = supportPrune(await supportLoad(user.id)); /* v1.9.18: so o que ainda vale */
       return send(res, 200, { messages: supportPublic(supMsgs) });
     }
     if (pathname === '/api/support' && req.method === 'POST') {
@@ -2303,7 +2340,7 @@ const server = http.createServer(async function (req, res) {
       const supBody = await readJson(req);
       const supText = String(supBody.message || '').trim().slice(0, SUPPORT_MSG_MAX);
       if (!supText) return err(res, 400, 'Escreva a mensagem antes de enviar.');
-      let supConv = await supportLoad(user.id);
+      let supConv = supportPrune(await supportLoad(user.id)); /* v1.9.18 */
       supConv.push({ from: 'user', text: supText, at: Date.now() });
       /* v1.9.16 — devolução/reembolso: o Gemini NUNCA resolve; pede
          para aguardar a equipe de suporte (sem chamar o Gemini). */
@@ -2341,7 +2378,9 @@ const server = http.createServer(async function (req, res) {
         const supUid = supRows[i].key.slice(SUPPORT_KEY_PREFIX.length);
         let supList = [];
         try { supList = JSON.parse(supRows[i].value) || []; } catch (e) { supList = []; }
-        if (!Array.isArray(supList) || !supList.length) continue;
+        if (!Array.isArray(supList)) continue;
+        supList = supportPrune(supList); /* v1.9.18: so o que ainda vale */
+        if (!supList.length) continue;
         const supU = supById[supUid] || {};
         let supLastOwnerAt = 0;
         supList.forEach(function (m) { if (m.from === 'owner' && m.at > supLastOwnerAt) supLastOwnerAt = m.at; });
@@ -2360,7 +2399,7 @@ const server = http.createServer(async function (req, res) {
       const supUid2 = String(supBody2.userId || '').trim();
       const supText2 = String(supBody2.message || '').trim().slice(0, SUPPORT_MSG_MAX);
       if (!supUid2 || !supText2) return err(res, 400, 'Informe o usuário e a resposta.');
-      let supConv2 = await supportLoad(supUid2);
+      let supConv2 = supportPrune(await supportLoad(supUid2)); /* v1.9.18 */
       if (!supConv2.length) return err(res, 404, 'Conversa não encontrada.');
       supConv2.push({ from: 'owner', text: supText2, at: Date.now() });
       /* v1.9.16 — a resposta da equipe vira aprendizado (FAQ): a
