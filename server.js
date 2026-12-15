@@ -147,7 +147,7 @@ const { URL } = require('url');
 const zlib = require('zlib');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.9.18';
+const VERSION = '1.9.19';
 /* v1.8.2 — conta do dono (painel escondido com PIN, chave Pix no servidor).
    O dono é identificado pelo e-mail; troque por OWNER_EMAIL no ambiente
    se a conta do dono mudar. O e-mail do dono NÃO é segredo (é o login
@@ -1196,6 +1196,20 @@ function geminiCost(pathname) {
   if (p.indexOf('predictlongrunning') >= 0) return COST.geminiVideo;
   if (p.indexOf('image') >= 0) return COST.geminiImage;
   return COST.geminiText;
+}
+
+/* v1.9.19: o app injeta device_id em toda chamada ao servidor, mas o Google
+   rejeita campo desconhecido no corpo (HTTP 400 "Unknown name device_id").
+   Remove só o campo de nível superior device_id do corpo do /gemini;
+   corpo que não é JSON objeto, ou sem device_id, segue inalterado. */
+function stripGeminiDeviceId(bodyBuf) {
+  if (!bodyBuf || !bodyBuf.length) return bodyBuf;
+  let j = null;
+  try { j = JSON.parse(bodyBuf.toString('utf8')); } catch (e) { return bodyBuf; }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return bodyBuf;
+  if (!Object.prototype.hasOwnProperty.call(j, 'device_id')) return bodyBuf;
+  delete j.device_id;
+  return Buffer.from(JSON.stringify(j));
 }
 function polloCost(pathname, method) {
   if (method !== 'POST') return 0;
@@ -2467,7 +2481,8 @@ const server = http.createServer(async function (req, res) {
       const rest = pathname.slice('/gemini'.length) || '/';
       const cost = req.method === 'POST' ? geminiCost(rest) : 0;
       if (!needCredits(res, user, cost)) return;
-      const body = req.method === 'POST' ? await readBody(req) : null;
+      let body = req.method === 'POST' ? await readBody(req) : null;
+      body = stripGeminiDeviceId(body); /* v1.9.19: tira device_id antes do Google */
       return proxyUpstream(res, 'https://generativelanguage.googleapis.com/v1beta' + rest + u.search, req.method,
         { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY }, body,
         cost ? { user: user, cost: cost } : null);
