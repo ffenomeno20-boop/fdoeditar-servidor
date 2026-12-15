@@ -147,7 +147,7 @@ const { URL } = require('url');
 const zlib = require('zlib');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.9.19';
+const VERSION = '1.9.20';
 /* v1.8.2 — conta do dono (painel escondido com PIN, chave Pix no servidor).
    O dono é identificado pelo e-mail; troque por OWNER_EMAIL no ambiente
    se a conta do dono mudar. O e-mail do dono NÃO é segredo (é o login
@@ -1918,8 +1918,8 @@ async function handleRegister(req, res) {
    (arquivo FDOeditar-v1.9.8.apk ao lado deste server.js no repo).
    Nenhuma chave aparece aqui: as chaves continuam só nas variáveis
    de ambiente da Render. */
-const APK_FILE = path.join(__dirname, 'FDOeditar-v1.9.13.apk');
-const APK_NAME = 'FDOeditar-v1.9.13.apk';
+const APK_FILE = path.join(__dirname, 'FDOeditar-v1.9.14.apk');
+const APK_NAME = 'FDOeditar-v1.9.14.apk';
 function apkAvailable() {
   try { return fs.existsSync(APK_FILE) && fs.statSync(APK_FILE).size > 100000; } catch (e) { return false; }
 }
