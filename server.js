@@ -92,6 +92,20 @@
  *   não existe mais Pix manual (chave do Nubank) na compra.
  *   O token nunca aparece em resposta nem em log.
  */
+/* v1.9.23-web — A2E.AI V2 COMO PADRÃO NA GERAÇÃO/EDIÇÃO DE IMAGEM (só servidor, sem APK novo).
+   Pedido do Fernando (2026-12-16 15:32–15:33): muita gente não gosta das montagens por conta do
+   modelo. Verificado no código do app v1.9.14: "Editar imagem por prompt" e "Texto para imagem"
+   usam o endpoint /v1/userText2Image/start e o seletor deixa por padrão o primeiro modelo, 'a2e'
+   (A2E.AI V1) — por isso sai V1 quando a pessoa não troca. Imagem para vídeo JÁ usa V2 por
+   padrão no app. Mudança, e SÓ ela: no proxy /a2e, quando o corpo pede model_type 'a2e' SÓ no
+   endpoint /v1/userText2Image/start, o servidor reescreve para 'a2e-v2' antes de mandar para a
+   A2E. Quem escolhe outro modelo na mão ('a2e-v2', 'a2e-v3', 'seedream' + versão, 'zimage',
+   'wan2.7-image' etc.) continua com a escolha dele; corpo sem model_type não muda. NUNCA mexe
+   nos outros endpoints — imagem para vídeo (já V2, 8/s) e foto falante (outra família de
+   modelos v1/v2, 6/s vs 30/s) seguem intactos. Edição de imagem continua 10 créditos.
+   Ressalva: o seletor no app vai continuar mostrando "A2E.AI" selecionado — só o RESULTADO muda
+   para V2; o rótulo só muda com APK novo, depois.
+ */
 /* v1.9.22-web — DOWNLOAD DO ZUVIK COM NOME FIXO (sem APK novo do FDOeditar).
    Feito a partir do server-v1.9.21-web.js: só VERSION (1.9.21 -> 1.9.22)
    e o download do Zuvik passa a ter nome fixo: GET /download/Zuvik.apk
@@ -172,7 +186,7 @@ const { URL } = require('url');
 const zlib = require('zlib');
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.9.22';
+const VERSION = '1.9.23';
 /* v1.8.2 — conta do dono (painel escondido com PIN, chave Pix no servidor).
    O dono é identificado pelo e-mail; troque por OWNER_EMAIL no ambiente
    se a conta do dono mudar. O e-mail do dono NÃO é segredo (é o login
@@ -2600,9 +2614,26 @@ const server = http.createServer(async function (req, res) {
       const rest = pathname.slice('/a2e'.length) || '/';
       /* v1.8.0: lê o corpo ANTES de calcular o custo — o vídeo é cobrado
          por segundo (taxa × duração) e a duração vem no corpo. */
-      const body = req.method === 'POST' ? await readBody(req) : null;
+      let body = req.method === 'POST' ? await readBody(req) : null;
       let bodyJson = null;
       if (body && body.length) { try { bodyJson = JSON.parse(body.toString('utf8')); } catch (e) { bodyJson = null; } }
+      /* v1.9.23: A2E.AI V2 como padrão na geração/edição de imagem.
+         O app (v1.9.14) deixa o seletor no primeiro modelo, 'a2e' (V1),
+         em "Editar imagem por prompt" e "Texto para imagem" — e muita
+         gente não gosta do resultado por causa do modelo. Só neste
+         endpoint (/v1/userText2Image/start), quando o corpo pede
+         model_type 'a2e' (o padrão do app), o servidor troca para
+         'a2e-v2' antes de mandar para a A2E. Quem escolhe outro modelo
+         na mão ('a2e-v2', 'a2e-v3', 'seedream' + versão, 'zimage',
+         'wan2.7-image' etc.) continua com a escolha dele; corpo sem
+         model_type não muda. NUNCA mexe nos outros endpoints: imagem
+         para vídeo já usa V2 por padrão no app e foto falante usa outra
+         família de modelos (v1/v2, 6/s vs 30/s). Custo segue 10. */
+      if (req.method === 'POST' && bodyJson && typeof bodyJson === 'object' && !Array.isArray(bodyJson)
+        && rest.toLowerCase() === '/v1/usertext2image/start' && bodyJson.model_type === 'a2e') {
+        bodyJson.model_type = 'a2e-v2';
+        body = Buffer.from(JSON.stringify(bodyJson));
+      }
       const cost = req.method === 'POST' ? a2eCost(rest, bodyJson) : 0;
       if (!needCredits(res, user, cost)) return;
       return proxyUpstream(res, A2E_BASE_URL + rest + u.search, req.method,
