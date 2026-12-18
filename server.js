@@ -92,6 +92,14 @@
  *   não existe mais Pix manual (chave do Nubank) na compra.
  *   O token nunca aparece em resposta nem em log.
  */
+/* v1.9.24-web — PIX DO EFRAIM OBRAS FÁCIL (só servidor, sem APK novo).
+   Pedido do Fernando (2026-12-18 15:35): ligar o Pix do Efraim. O módulo mora em
+   server-obrasfacil-pix.js, ao lado deste arquivo. O token do Mercado Pago é o MESMO do
+   FDOeditar (MP_ACCESS_TOKEN, já no ambiente); o Supabase do Efraim vem de
+   SUPABASE_OBRASFACIL_URL e SUPABASE_OBRASFACIL_SERVICE_ROLE_KEY (só no ambiente da
+   Render, nunca no APK nem no chat). NADA do FDOeditar muda: só entram as 3 rotas
+   /obrasfacil/pix/* (criar, webhook, status). O app do Efraim já aponta para este
+   servidor (PIX_SERVER_URL), então não precisa de APK novo.
 /* v1.9.23-web — A2E.AI V2 COMO PADRÃO NA GERAÇÃO/EDIÇÃO DE IMAGEM (só servidor, sem APK novo).
    Pedido do Fernando (2026-12-16 15:32–15:33): muita gente não gosta das montagens por conta do
    modelo. Verificado no código do app v1.9.14: "Editar imagem por prompt" e "Texto para imagem"
@@ -184,9 +192,10 @@ const path = require('path');
 const crypto = require('crypto');
 const { URL } = require('url');
 const zlib = require('zlib');
+const pixObras = require('./server-obrasfacil-pix.js'); // v1.9.24: Pix do Efraim (R$ 10 p/ ver o contato)
 
 const PORT = Number(process.env.PORT || 8787);
-const VERSION = '1.9.23';
+const VERSION = '1.9.24';
 /* v1.8.2 — conta do dono (painel escondido com PIN, chave Pix no servidor).
    O dono é identificado pelo e-mail; troque por OWNER_EMAIL no ambiente
    se a conta do dono mudar. O e-mail do dono NÃO é segredo (é o login
@@ -2684,6 +2693,16 @@ const server = http.createServer(async function (req, res) {
         });
         return fs.createReadStream(ZUVIK_APK_FILE).pipe(res);
       }
+    }
+
+    /* --- Pix do Efraim Obras Fácil (v1.9.24) ---
+       R$ 10 para ver o contato do pedido. O módulo mora em
+       server-obrasfacil-pix.js, ao lado deste arquivo, e usa o MESMO token
+       do Mercado Pago do FDOeditar (MP_ACCESS_TOKEN, já no ambiente).
+       O contato e o chat só liberam quando o pagamento está aprovado
+       e o valor bate — igual à regra do FDOeditar. */
+    if (req.url.indexOf('/obrasfacil/pix/') === 0) {
+      return pixObras.handleObrasFacilPix(req, res);
     }
 
     return err(res, 404, 'Rota não encontrada.');
